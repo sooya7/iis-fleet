@@ -66,7 +66,20 @@ def run():
         bin_dir.mkdir()
         for app in ("codex","agy","opencode","claude"):
             target=bin_dir/app
-            target.write_text("#!/bin/sh\necho test-version\n")
+            if app=="claude":
+                target.write_text("""#!/usr/bin/env python3
+import json, sys
+if "--version" in sys.argv:
+    print("test-version")
+    sys.exit(0)
+prompt = sys.stdin.read()
+if "FAIL_STEP_MARKER" in prompt:
+    sys.stderr.write("RAW_ERR_SECRET_MARKER_8821\\n")
+    sys.exit(1)
+print(json.dumps({"result": "SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741 completed"}))
+""")
+            else:
+                target.write_text("#!/bin/sh\necho test-version\n")
             target.chmod(0o700)
         fake_ssh=bin_dir/"ssh"
         fake_ssh.write_text("""#!/usr/bin/env python3
@@ -315,7 +328,16 @@ sys.exit(1)
             expect(p.locator('#toast')).to_have_text('已保存为模板')
             click('review');click('confirm')
             expect(p.locator('dialog')).to_contain_text('已完成',timeout=6500)
+            first_run_id=p.locator('#dialog').get_attribute('data-run')
+            assert first_run_id,'missing data-run on detail dialog'
             click('resultChat');expect(p.locator('#prompt')).to_have_value(__import__('re').compile('请帮我看一下'))
+            # Concise clickable local run brief appears in persistent chat and opens exact run
+            expect(p.locator('.runBrief[data-arg="'+first_run_id+'"]')).to_contain_text('已完成')
+            expect(p.locator('.runBrief[data-arg="'+first_run_id+'"]')).to_contain_text('共 2/2 步成功')
+            p.locator('.runBrief[data-arg="'+first_run_id+'"]').click()
+            expect(p.locator('#dialog')).to_be_visible()
+            assert p.locator('#dialog').get_attribute('data-run')==first_run_id
+            click('close')
             go('runs');click('detail','#runRows');click('reuse')
             assert p.locator('.step').count()==2
             p.locator('#loopYes').check();click('review')
@@ -324,6 +346,128 @@ sys.exit(1)
             expect(p.locator('.cycle')).to_contain_text('1 / 2',timeout=6000)
             click('stopLoop');click('confirm')
             expect(p.locator('.cycle')).to_contain_text('已取消',timeout=5000)
+            # Real UI workflow with synthetic output privacy marker: never in chat brief or model calls, inspectable on demand in detail
+            calls_before_brief=len(calls)
+            go('build');click('reset')
+            p.locator('#jobTitle').fill('隐私检查任务')
+            p.locator('[data-step="0"] [name=Agent]').select_option('claude')
+            p.locator('[data-step="0"] [name=Prompt]').fill('请检查当前状态')
+            click('review');click('confirm')
+            expect(p.locator('dialog')).to_contain_text('已完成',timeout=6500)
+            privacy_run_id=p.locator('#dialog').get_attribute('data-run')
+            click('close')
+            go('chat')
+            expect(p.locator('.runBrief[data-arg="'+privacy_run_id+'"]')).to_contain_text('隐私检查任务')
+            expect(p.locator('.runBrief[data-arg="'+privacy_run_id+'"]')).to_contain_text('共 1/1 步成功')
+            assert 'SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741' not in p.locator('#stream').inner_text()
+            assert len(calls)==calls_before_brief,'run brief must not call external model'
+            p.locator('.runBrief[data-arg="'+privacy_run_id+'"]').click()
+            expect(p.locator('#dialog')).to_be_visible()
+            assert p.locator('#dialog').get_attribute('data-run')==privacy_run_id
+            expect(p.locator('#dialog')).to_contain_text('SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741')
+            click('close')
+            # Real UI failing 2-step workflow: truthful failure brief + bounded privacy-preserving resultChat draft
+            go('build');click('reset')
+            p.locator('#jobTitle').fill('两步异常测试')
+            p.locator('[data-step="0"] [name=Agent]').select_option('claude')
+            p.locator('[data-step="0"] [name=Prompt]').fill('step1 private check')
+            click('addStep')
+            p.locator('[data-step="1"] [name=Agent]').select_option('claude')
+            p.locator('[data-step="1"] [name=Prompt]').fill('trigger FAIL_STEP_MARKER')
+            p.locator('[data-step="1"] [name=dep0]').select_option('after')
+            click('review');click('confirm')
+            expect(p.locator('dialog')).to_contain_text('失败',timeout=6500)
+            fail_run_id=p.locator('#dialog').get_attribute('data-run')
+            # Local details retain raw output on demand
+            expect(p.locator('#dialog')).to_contain_text('SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741')
+            # details -> 带回对话 produces bounded status/count/step-number-only draft (no raw output, commands, or title)
+            click('resultChat')
+            draft_val=p.locator('#prompt').input_value()
+            assert '请帮我看一下这次任务的结果：状态 失败' in draft_val, draft_val
+            assert '1/2 步成功' in draft_val and '第 2 步（失败）' in draft_val, draft_val
+            assert len(draft_val)<=240, draft_val
+            for forbidden in ('SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741','FAIL_STEP_MARKER','RAW_ERR_SECRET_MARKER_8821','两步异常测试','claude','step1 private check'):
+                assert forbidden not in draft_val, (forbidden,draft_val)
+            # Sending that draft transfers only bounded status/count/step-number text, never raw CLI output
+            calls_before_send=len(calls)
+            click('send')
+            expect(p.locator('[data-act=send]')).to_be_visible(timeout=5000)
+            p.wait_for_timeout(180)
+            assert len(calls)==calls_before_send+1
+            sent_payload=json.dumps(calls[-1],ensure_ascii=False)
+            for forbidden in ('SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741','FAIL_STEP_MARKER','RAW_ERR_SECRET_MARKER_8821'):
+                assert forbidden not in sent_payload, (forbidden,sent_payload)
+            fail_brief=p.locator('.runBrief[data-arg="'+fail_run_id+'"]')
+            expect(fail_brief).to_contain_text('两步异常测试')
+            expect(fail_brief).to_contain_text('失败')
+            expect(fail_brief).to_contain_text('1/2 步成功')
+            expect(fail_brief).to_contain_text('首个异常：第 2 步（失败）')
+            assert 'FAIL_STEP_MARKER' not in p.locator('#stream').inner_text()
+            assert 'RAW_ERR_SECRET_MARKER_8821' not in p.locator('#stream').inner_text()
+            assert 'SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741' not in p.locator('#stream').inner_text()
+            # Real untitled ask workflow: private prompt is NOT repeated verbatim as chat card title, exact RunID link preserved
+            go('build');click('reset')
+            p.locator('[data-step="0"] [name=Agent]').select_option('claude')
+            p.locator('[data-step="0"] [name=Prompt]').fill('SYNTHETIC_PRIVATE_PROMPT_6612 inspect credentials')
+            click('review');click('confirm')
+            expect(p.locator('dialog')).to_contain_text('已完成',timeout=6500)
+            untitled_run_id=p.locator('#dialog').get_attribute('data-run')
+            click('close')
+            go('chat')
+            untitled_brief=p.locator('.runBrief[data-arg="'+untitled_run_id+'"]')
+            expect(untitled_brief).to_contain_text('Agent 任务')
+            expect(untitled_brief).to_contain_text('共 1/1 步成功')
+            assert 'SYNTHETIC_PRIVATE_PROMPT_6612' not in p.locator('#stream').inner_text()
+            untitled_brief.click()
+            expect(p.locator('#dialog')).to_be_visible()
+            assert p.locator('#dialog').get_attribute('data-run')==untitled_run_id
+            expect(p.locator('#dialog')).to_contain_text('SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741')
+            click('close')
+            # Two different real loop IDs with identical title and steps each report their round-1 result without false suppression/recovery
+            for loop_idx in range(2):
+                go('build');click('reset')
+                p.locator('#jobTitle').fill('同计划双循环测试')
+                p.locator('[data-step="0"] [name=Action]').select_option('health')
+                p.locator('#loopYes').check()
+                click('review');click('confirm')
+                expect(p.locator('.cycle',has_text='同计划双循环测试').nth(0)).to_contain_text('1 / 2',timeout=6000)
+                p.locator('.cycle',has_text='同计划双循环测试').locator('[data-act=stopLoop]').first.click()
+                click('confirm')
+                expect(p.locator('.cycle',has_text='同计划双循环测试').nth(0)).to_contain_text('已取消',timeout=5000)
+            go('chat')
+            dup_loop_briefs=p.locator('.runBrief',has_text='同计划双循环测试 · 第 1/2 轮')
+            expect(dup_loop_briefs).to_have_count(2)
+            loop_run_ids=[dup_loop_briefs.nth(0).get_attribute('data-arg'),dup_loop_briefs.nth(1).get_attribute('data-arg')]
+            assert loop_run_ids[0] and loop_run_ids[1] and loop_run_ids[0]!=loop_run_ids[1], loop_run_ids
+            for idx in range(2):
+                assert '已恢复' not in dup_loop_briefs.nth(idx).inner_text()
+                dup_loop_briefs.nth(idx).click()
+                expect(p.locator('#dialog')).to_be_visible()
+                assert p.locator('#dialog').get_attribute('data-run')==loop_run_ids[idx]
+                click('close')
+            brief_count_before_reload=p.locator('.runBrief').count()
+            if os.environ.get('FLEET_SCREENSHOT_DIR'):
+                Path(os.environ['FLEET_SCREENSHOT_DIR']).mkdir(parents=True,exist_ok=True)
+                p.screenshot(path=str(Path(os.environ['FLEET_SCREENSHOT_DIR'])/'chat-run-briefs-light.png'))
+            fail_brief.click()
+            expect(p.locator('#dialog')).to_be_visible()
+            assert p.locator('#dialog').get_attribute('data-run')==fail_run_id
+            if os.environ.get('FLEET_SCREENSHOT_DIR'):
+                p.screenshot(path=str(Path(os.environ['FLEET_SCREENSHOT_DIR'])/'chat-run-brief-detail.png'))
+            click('close')
+            # Reload and full backend reopen preserve exact brief count, privacy, and links without duplicates
+            p.reload();p.locator('#prompt').wait_for()
+            assert p.locator('.runBrief').count()==brief_count_before_reload
+            stop();boot()
+            assert p.locator('.runBrief').count()==brief_count_before_reload
+            expect(p.locator('.runBrief',has_text='同计划双循环测试 · 第 1/2 轮')).to_have_count(2)
+            stream_after_reopen=p.locator('#stream').inner_text()
+            for forbidden in ('SYNTHETIC_PRIVATE_PROMPT_6612','SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741','FAIL_STEP_MARKER','RAW_ERR_SECRET_MARKER_8821'):
+                assert forbidden not in stream_after_reopen, forbidden
+            p.locator('.runBrief[data-arg="'+untitled_run_id+'"]').click()
+            expect(p.locator('#dialog')).to_be_visible()
+            assert p.locator('#dialog').get_attribute('data-run')==untitled_run_id
+            click('close')
             go('settings')
             p.locator('[name=Theme]').select_option('dark');click('saveSettings')
             expect(p.locator('html')).to_have_attribute('data-theme','dark')
