@@ -1570,6 +1570,24 @@ def run_history_scale_checks(browser, bin_dir, fleet_dev, screenshot_dir=''):
             expect(p.locator('#historyRows .historyRow')).to_have_count(1)
             expect(p.locator('#historyRows .historyRow[data-arg="0000000000000005"]')).to_have_count(1)
 
+            # 5b-iii. Rapid close-button click + immediate Ctrl+K in the same event turn:
+            # Late native <dialog> close event must NOT invalidate the newly opened history dialog,
+            # stall search on "正在查找…", or disable clicking an old item.
+            p.evaluate("""() => {
+                const closeBtn = document.querySelector('#dialog [data-act="close"]')
+                if (!closeBtn) throw new Error('missing dialog close button')
+                closeBtn.click()
+                document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
+            }""")
+            p.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+            expect(p.locator('#dialog')).to_be_visible()
+            expect(p.locator('#dialog')).to_have_attribute('data-history', '1')
+            expect(p.locator('#historyRows .historyRow')).to_have_count(40)
+            expect(p.locator('#historyMeta')).not_to_contain_text('正在查找')
+            p.locator('#historySearch').fill('Alpha-Early-Needle')
+            expect(p.locator('#historyRows .historyRow')).to_have_count(1)
+            expect(p.locator('#historyRows .historyRow[data-arg="0000000000000005"]')).to_have_count(1)
+
             # 6. Click early match #5 -> bounded API (35) + bounded DOM (35, never 1200) + focus + draft preserved.
             win_before=len(window_api_sizes)
             p.locator('#historyRows .historyRow[data-arg="0000000000000005"]').click()
