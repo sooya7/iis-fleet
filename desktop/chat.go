@@ -335,7 +335,7 @@ func (a *App) direct(prompt string) (string, bool) {
 		sort.Slice(r, func(i, j int) bool { return r[i].Updated > r[j].Updated })
 		var lines []string
 		for _, v := range r[:min(10, len(r))] {
-			lines = append(lines, fmt.Sprintf("- %s · %s · %s", v.Title, v.State, v.ID[:8]))
+			lines = append(lines, fmt.Sprintf("- %s · %s · %s", briefTitle(v), v.State, v.ID[:8]))
 		}
 		return strings.Join(lines, "\n"), true
 	}
