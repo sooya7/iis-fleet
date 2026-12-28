@@ -369,7 +369,69 @@ func checkRun(r *Run) error {
 	}
 	return nil
 }
+type localExecLock struct {
+	path  string
+	write bool
+}
+
+func canonicalLockPath(cwd string) string {
+	clean := filepath.Clean(cwd)
+	if real, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = filepath.Clean(real)
+	}
+	return clean
+}
+
+func sameOrSubdirPath(target, base string) bool {
+	if target == "" || base == "" {
+		return false
+	}
+	t := filepath.Clean(target)
+	b := filepath.Clean(base)
+	if runtime.GOOS == "windows" {
+		t = strings.ToLower(t)
+		b = strings.ToLower(b)
+	}
+	if t == b {
+		return true
+	}
+	if !strings.HasSuffix(b, string(os.PathSeparator)) {
+		b += string(os.PathSeparator)
+	}
+	return strings.HasPrefix(t, b)
+}
+
+func pathsOverlap(p1, p2 string) bool {
+	return sameOrSubdirPath(p1, p2) || sameOrSubdirPath(p2, p1)
+}
+
+func (a *App) acquireLocalLock(cwd string, write bool) (func(), bool) {
+	path := canonicalLockPath(cwd)
+	a.local.Lock()
+	defer a.local.Unlock()
+	if a.localActive == nil {
+		a.localActive = map[uint64]localExecLock{}
+	}
+	for _, active := range a.localActive {
+		if pathsOverlap(path, active.path) && (write || active.write) {
+			return nil, false
+		}
+	}
+	a.localSeq++
+	lockID := a.localSeq
+	a.localActive[lockID] = localExecLock{path: path, write: write}
+	return func() {
+		a.local.Lock()
+		delete(a.localActive, lockID)
+		a.local.Unlock()
+	}, true
+}
+
 func (a *App) callLocal(ctx context.Context, s Step) (string, error) {
+	return a.callLocalWithActivity(ctx, s, nil)
+}
+
+func (a *App) callLocalWithActivity(ctx context.Context, s Step, onActivity func(int)) (string, error) {
 	if s.Action == "health" {
 		b, _ := json.Marshal(localNode())
 		return string(b), nil
@@ -378,16 +440,17 @@ func (a *App) callLocal(ctx context.Context, s Step) (string, error) {
 	if bin == "" {
 		return "", errors.New("在本机没有找到 " + s.Agent)
 	}
-	if !a.local.TryLock() {
-		return "", errors.New("本机工作目录正忙，请稍后再试")
-	}
-	defer a.local.Unlock()
-	stepCtx, cancel := context.WithTimeout(ctx, time.Duration(s.Timeout)*time.Second)
-	defer cancel()
 	cwd, e := a.directory(s)
 	if e != nil {
 		return "", e
 	}
+	release, ok := a.acquireLocalLock(cwd, s.Mode == "edit")
+	if !ok {
+		return "", errors.New("本机工作目录正忙，请稍后再试")
+	}
+	defer release()
+	stepCtx, cancel := context.WithTimeout(ctx, time.Duration(s.Timeout)*time.Second)
+	defer cancel()
 	args := []string{"--version"}
 	input := ""
 	file := filepath.Join(a.dir, "answer-"+id()+".txt")
@@ -441,7 +504,12 @@ func (a *App) callLocal(ctx context.Context, s Step) (string, error) {
 	quiet(cmd)
 	cmd.WaitDelay = 2 * time.Second
 	out := &limited{max: 4 << 20}
-	cmd.Stdout = out
+	if onActivity != nil {
+		cmd.Stdout = &activityWriter{dst: out, onWrite: onActivity}
+		cmd.Stderr = &activityWriter{dst: io.Discard, onWrite: onActivity}
+	} else {
+		cmd.Stdout = out
+	}
 	if e := runManagedCmd(stepCtx, cmd); e != nil {
 		var scopeErr *processScopeError
 		if errors.As(e, &scopeErr) {

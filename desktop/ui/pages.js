@@ -567,15 +567,54 @@ function runRow(r, remote) {
   let list = Object.values(r.Results)
   return `<button class="runRow" data-act="${remote ? "remoteDetail" : "detail"}" data-arg="${esc(r.ID)}"><i class="box">${ico(remote ? "cloud" : "workflow")}</i><div><b>${esc(r.Title)}</b><small>${date(r.At)} · ${esc(r.ID.slice(0, 8))} · ${list.filter((s) => s.State === "success").length}/${list.length} 步</small></div><div class="push"></div>${badge(r.State)}${ico("chevron-right", 16)}</button>`
 }
+const clockTime = (t) =>
+  t
+    ? new Date(t).toLocaleTimeString("zh-CN", {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      })
+    : "—"
+function formatDuration(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000))
+  if (total < 60) return total + " 秒"
+  const m = Math.floor(total / 60),
+    s = total % 60
+  if (m < 60) return s ? `${m} 分 ${s} 秒` : `${m} 分`
+  const h = Math.floor(m / 60),
+    rm = m % 60
+  return rm ? `${h} 小时 ${rm} 分` : `${h} 小时`
+}
+function liveProgressBlock(prog) {
+  if (!prog || !prog.startedAt) return ""
+  const nowMs = Date.now()
+  const elapsed = formatDuration(nowMs - prog.startedAt)
+  const hasOutput = Number(prog.outputEvents) > 0 && Number(prog.lastOutputAt) > 0
+  const stateText = hasOutput
+    ? `最近有输出 · ${clockTime(prog.lastOutputAt)}（${formatDuration(nowMs - prog.lastOutputAt)}前）· 已收到 ${prog.outputEvents} 次输出活动`
+    : "尚未收到输出 · 进程仍在运行，无输出不代表卡死"
+  return `<div class="liveProgress ${hasOutput ? "hasOutput" : "quiet"}" data-live-step="${esc(prog.step)}"><div class="row spread"><span class="liveState">${hasOutput ? "最近有输出" : "尚未收到输出"}</span><small>当前步骤 ${esc(prog.step)} · 启动于 ${clockTime(prog.startedAt)} · 已运行 ${elapsed}</small></div><small>${esc(stateText)}</small></div>`
+}
 function detail(id) {
   const r = state.runs.find((x) => x.ID === id)
   if (!r) return
   currentRun = id
-  const scroll = $("#dialog .dialogBody")?.scrollTop || 0
+  const d = $("#dialog")
+  const sameRun = Boolean(d?.open && d.dataset.run === id)
+  const scroll = sameRun ? d.querySelector(".dialogBody")?.scrollTop || 0 : 0
+  const openDetails = sameRun
+    ? new Set(
+        [...d.querySelectorAll("details[open][data-step-details]")].map(
+          (el) => el.dataset.stepDetails,
+        ),
+      )
+    : new Set()
+  const prog = r.State === "running" ? state.progress?.[r.ID] || null : null
   const body = `<div class="row spread">${badge(r.State)}<small>${date(r.At)} · ${r.ID.slice(0, 8)}</small></div>
  ${r.Remote ? `<p>控制端回执 · ${esc(r.Remote)}</p>` : ""}
  ${r.Error ? `<p class="warn">${esc(r.Error)}</p>` : ""}
- ${r.Steps.map((s, i) => resultRow(s.Name, r.Results[s.Name], s)).join("")}`
+ ${r.Steps.map((s) => resultRow(s.Name, r.Results[s.Name], s, prog, r.State, openDetails.has(s.Name))).join("")}`
   modal(
     r.Title,
     body,
@@ -593,9 +632,11 @@ function detail(id) {
   $("#dialog").dataset.run = id
   $("#dialog .dialogBody").scrollTop = scroll
 }
-function resultRow(name, v, s) {
-  return `<div class="review"><div class="row spread"><b>${esc(name)} · ${esc(nodeName(v?.Node || s?.Node))} / ${esc(agentName(v?.Agent || s?.Agent || "状态检查"))}</b>${badge(v?.State || "queued")}</div>
- ${s?.Prompt ? `<details><summary>原始指令</summary><div class="pre">${esc(s.Prompt)}</div></details>` : ""}
+function resultRow(name, v, s, prog = null, runState = "", promptOpen = false) {
+  const showLive = runState === "running" && v?.State === "running" && prog && prog.step === name
+  return `<div class="review" data-step-row="${esc(name)}"><div class="row spread"><b>${esc(name)} · ${esc(nodeName(v?.Node || s?.Node))} / ${esc(agentName(v?.Agent || s?.Agent || "状态检查"))}</b>${badge(v?.State || "queued")}</div>
+ ${showLive ? liveProgressBlock(prog) : ""}
+ ${s?.Prompt ? `<details data-step-details="${esc(name)}"${promptOpen ? " open" : ""}><summary>原始指令</summary><div class="pre">${esc(s.Prompt)}</div></details>` : ""}
  ${v?.Output ? `<div class="pre">${esc(v.Output)}</div>` : ""}</div>`
 }
 async function remoteDetail(id, op = "show") {
