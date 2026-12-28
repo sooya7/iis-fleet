@@ -33,8 +33,9 @@ func checkURL(raw string) error {
 	}
 	return nil
 }
-func (a *App) request(ctx context.Context, s Settings, path string, body any) (*http.Response, error) {
-	if e := checkURL(s.Base); e != nil {
+func (a *App) doAPIRequest(ctx context.Context, base, bearerKey, path string, body any) (*http.Response, error) {
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	if e := checkURL(base); e != nil {
 		return nil, e
 	}
 	method := "GET"
@@ -44,24 +45,12 @@ func (a *App) request(ctx context.Context, s Settings, path string, body any) (*
 		data, _ := json.Marshal(body)
 		inp = bytes.NewReader(data)
 	}
-	req, e := http.NewRequestWithContext(ctx, method, s.Base+path, inp)
+	req, e := http.NewRequestWithContext(ctx, method, base+path, inp)
 	if e != nil {
-		return nil, e
+		return nil, errors.New("接口地址格式不正确")
 	}
-	a.guard.Lock()
-	if s.Base != a.settings().Base {
-		a.guard.Unlock()
-		return nil, errors.New("接口已更换，请重试")
-	}
-	var cipher []byte
-	a.load("config", "secret", &cipher)
-	a.guard.Unlock()
-	if len(cipher) > 0 {
-		key, e := protect(cipher, false)
-		if e != nil {
-			return nil, errors.New("当前用户无法解开密钥，请重新填写")
-		}
-		req.Header.Set("Authorization", "Bearer "+string(key))
+	if bearerKey != "" {
+		req.Header.Set("Authorization", "Bearer "+bearerKey)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	client := http.Client{Timeout: 300 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -78,11 +67,61 @@ func (a *App) request(ctx context.Context, s Settings, path string, body any) (*
 	}
 	return resp, nil
 }
-func (a *App) models(ctx context.Context) ([]string, error) {
+func (a *App) request(ctx context.Context, s Settings, path string, body any) (*http.Response, error) {
+	if e := checkURL(s.Base); e != nil {
+		return nil, e
+	}
+	a.guard.Lock()
+	if s.Base != a.settings().Base {
+		a.guard.Unlock()
+		return nil, errors.New("接口已更换，请重试")
+	}
+	var cipher []byte
+	a.load("config", "secret", &cipher)
+	a.guard.Unlock()
+	bearerKey := ""
+	if len(cipher) > 0 {
+		key, e := protectData(cipher, false)
+		if e != nil {
+			return nil, errors.New("当前用户无法解开密钥，请重新填写")
+		}
+		bearerKey = string(key)
+	}
+	return a.doAPIRequest(ctx, s.Base, bearerKey, path, body)
+}
+func (a *App) models(ctx context.Context, base, key string) ([]string, error) {
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	key = strings.TrimSpace(key)
+	if base == "" {
+		return nil, errors.New("请先填写包含 /v1 的接口根地址")
+	}
+	if e := checkURL(base); e != nil {
+		return nil, e
+	}
+	bearerKey := key
+	if bearerKey == "" {
+		a.guard.Lock()
+		saved := a.settings()
+		var cipher []byte
+		if saved.Base == base {
+			a.load("config", "secret", &cipher)
+		}
+		a.guard.Unlock()
+		if len(cipher) > 0 {
+			plain, e := protectData(cipher, false)
+			if e != nil {
+				return nil, errors.New("当前用户无法解开密钥，请重新填写")
+			}
+			bearerKey = string(plain)
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	resp, e := a.request(ctx, a.settings(), "/models", nil)
+	resp, e := a.doAPIRequest(ctx, base, bearerKey, "/models", nil)
 	if e != nil {
+		if errors.Is(e, context.DeadlineExceeded) {
+			return nil, errors.New("获取模型超时，请检查网关地址与网络")
+		}
 		return nil, e
 	}
 	defer resp.Body.Close()

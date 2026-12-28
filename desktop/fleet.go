@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	bolt "go.etcd.io/bbolt"
 	"io"
 	"os"
 	"os/exec"
@@ -146,7 +147,7 @@ func (a *App) rpc(ctx context.Context, alias string, request M, out any) error {
 	var status struct{ Error string }
 	json.Unmarshal(outbuf.Bytes(), &status)
 	if status.Error != "" {
-		return errors.New(status.Error)
+		return errors.New("控制端返回异常，请检查控制端配置与运行状态")
 	}
 	if e = json.Unmarshal(outbuf.Bytes(), out); e != nil {
 		return errors.New("控制端回复格式不正确，请核对 desktop_bridge.py")
@@ -167,14 +168,106 @@ func (a *App) syncRemote(ctx context.Context) error {
 	if e := a.rpc(ctx, alias, M{"op": "list"}, &remote); e != nil {
 		return e
 	}
+	if nodes == nil {
+		nodes = M{}
+	}
+	if remote == nil {
+		remote = []Receipt{}
+	}
 	a.guard.Lock()
 	defer a.guard.Unlock()
 	if a.settings().Alias != alias {
 		return errors.New("连接已切换，请重新同步")
 	}
-	a.save("config", "nodes", nodes)
-	a.save("config", "remote", remote)
-	return a.save("config", "synced", now())
+	stamp := now()
+	return a.db.Update(func(t *bolt.Tx) error {
+		b := t.Bucket([]byte("config"))
+		for k, v := range map[string]any{"nodes": nodes, "remote": remote, "synced": stamp} {
+			data, e := json.Marshal(v)
+			if e != nil {
+				return e
+			}
+			if e := b.Put([]byte(k), data); e != nil {
+				return e
+			}
+		}
+		return nil
+	})
+}
+func (a *App) connectSSH(ctx context.Context, alias string) (M, error) {
+	alias = strings.TrimSpace(alias)
+	if alias == "" {
+		return nil, errors.New("请先填写控制端的 SSH 别名或 user@host")
+	}
+	if !hostName.MatchString(alias) {
+		return nil, errors.New("请填 SSH 别名或 user@host，不要附加命令参数")
+	}
+	if !a.syncer.TryLock() {
+		return nil, errors.New("正在刷新节点")
+	}
+	defer a.syncer.Unlock()
+	var nodes M
+	var remote []Receipt
+	if e := a.rpc(ctx, alias, M{"op": "nodes"}, &nodes); e != nil {
+		return nil, e
+	}
+	if e := a.rpc(ctx, alias, M{"op": "list"}, &remote); e != nil {
+		return nil, e
+	}
+	if nodes == nil {
+		nodes = M{}
+	}
+	if remote == nil {
+		remote = []Receipt{}
+	}
+	a.guard.Lock()
+	defer a.guard.Unlock()
+	old := a.settings()
+	old.Alias = alias
+	old.HasKey = false
+	stamp := now()
+	e := a.db.Update(func(t *bolt.Tx) error {
+		b := t.Bucket([]byte("config"))
+		for k, v := range map[string]any{"settings": old, "nodes": nodes, "remote": remote, "synced": stamp} {
+			data, e := json.Marshal(v)
+			if e != nil {
+				return e
+			}
+			if e := b.Put([]byte(k), data); e != nil {
+				return e
+			}
+		}
+		return nil
+	})
+	if e != nil {
+		return nil, e
+	}
+	return M{"alias": alias, "synced": stamp}, nil
+}
+func (a *App) disconnectSSH() error {
+	if !a.syncer.TryLock() {
+		return errors.New("正在刷新节点")
+	}
+	defer a.syncer.Unlock()
+	a.guard.Lock()
+	defer a.guard.Unlock()
+	old := a.settings()
+	old.Alias = ""
+	old.HasKey = false
+	return a.db.Update(func(t *bolt.Tx) error {
+		b := t.Bucket([]byte("config"))
+		data, e := json.Marshal(old)
+		if e != nil {
+			return e
+		}
+		if e := b.Put([]byte("settings"), data); e != nil {
+			return e
+		}
+		b.Delete([]byte("nodes"))
+		b.Delete([]byte("remote"))
+		b.Delete([]byte("synced"))
+		return nil
+	})
 }
 
 func (s Step) job() M {
