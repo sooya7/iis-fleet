@@ -307,3 +307,290 @@ func TestLoopStops(t *testing.T) {
 		t.Fatal(l)
 	}
 }
+
+func withFakeProtect(t *testing.T) {
+	t.Helper()
+	orig := protectData
+	protectData = func(data []byte, save bool) ([]byte, error) {
+		if save {
+			return append([]byte("enc:"), data...), nil
+		}
+		if !bytes.HasPrefix(data, []byte("enc:")) {
+			return nil, os.ErrInvalid
+		}
+		return append([]byte{}, data[4:]...), nil
+	}
+	t.Cleanup(func() { protectData = orig })
+}
+
+func TestDecoupledAPISettingsAndKeyLifecycle(t *testing.T) {
+	withFakeProtect(t)
+	dir := t.TempDir()
+	a, e := openApp(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+
+	// 1. Configure API while SSH is unset.
+	if e := a.configureAPI(Settings{Chat: "api", LocalAgent: "claude", Base: "https://api.example.test/v1/", Model: "m1"}, "sk-placeholder-12345"); e != nil {
+		t.Fatalf("configureAPI failed: %v", e)
+	}
+	s := a.settings()
+	if s.Chat != "api" || s.Base != "https://api.example.test/v1" || s.Model != "m1" || !s.HasKey || s.Alias != "" {
+		t.Fatalf("unexpected settings after API save: %+v", s)
+	}
+
+	// 2. Update API Model with blank key -> preserves existing secret.
+	if e := a.configureAPI(Settings{Chat: "api", LocalAgent: "claude", Base: "https://api.example.test/v1", Model: "m2"}, ""); e != nil {
+		t.Fatalf("configureAPI blank key update failed: %v", e)
+	}
+	s = a.settings()
+	if s.Model != "m2" || !s.HasKey {
+		t.Fatalf("blank key overwrote secret or failed to update model: %+v", s)
+	}
+
+	// 3. Changing Base with blank key while HasKey is true must fail and keep previous values.
+	if e := a.configureAPI(Settings{Chat: "api", LocalAgent: "claude", Base: "https://other.example.test/v1", Model: "m3"}, ""); e == nil {
+		t.Fatal("expected error when changing Base with blank key while key exists")
+	}
+	s = a.settings()
+	if s.Base != "https://api.example.test/v1" || s.Model != "m2" || !s.HasKey {
+		t.Fatalf("failed Base change mutated settings: %+v", s)
+	}
+
+	// 4. Independent general save does not overwrite API or secret.
+	if e := a.configureGeneral(Settings{Persona: "新的偏好", Recent: 20, Theme: "dark", Recall: false, ShareStatus: true, Tray: true}); e != nil {
+		t.Fatalf("configureGeneral failed: %v", e)
+	}
+	s = a.settings()
+	if s.Theme != "dark" || s.Recent != 20 || s.Base != "https://api.example.test/v1" || s.Model != "m2" || !s.HasKey {
+		t.Fatalf("configureGeneral clobbered API settings: %+v", s)
+	}
+
+	// 5. Persist across restart.
+	a.close()
+	a, e = openApp(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer a.close()
+	s = a.settings()
+	if s.Theme != "dark" || s.Base != "https://api.example.test/v1" || s.Model != "m2" || !s.HasKey {
+		t.Fatalf("settings lost after restart: %+v", s)
+	}
+
+	// 6. Explicit clearKey removes only secret, preserving Base/Model/Theme.
+	if e := a.clearKey(); e != nil {
+		t.Fatalf("clearKey failed: %v", e)
+	}
+	s = a.settings()
+	if s.HasKey || s.Base != "https://api.example.test/v1" || s.Model != "m2" || s.Theme != "dark" {
+		t.Fatalf("clearKey affected non-secret settings: %+v", s)
+	}
+
+	// 7. After explicit clearKey, changing Base with blank key succeeds.
+	if e := a.configureAPI(Settings{Chat: "api", LocalAgent: "claude", Base: "https://other.example.test/v1", Model: "m3"}, ""); e != nil {
+		t.Fatalf("configureAPI after clearKey failed: %v", e)
+	}
+	s = a.settings()
+	if s.Base != "https://other.example.test/v1" || s.Model != "m3" || s.HasKey {
+		t.Fatalf("unexpected settings after Base change: %+v", s)
+	}
+}
+
+func TestModelsUsesCandidateWithoutSavingOrLeaking(t *testing.T) {
+	withFakeProtect(t)
+	a := testApp(t)
+
+	gw1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sk-saved-secret" {
+			w.WriteHeader(401)
+			w.Write([]byte(`{"error":"RAW_GW1_LEAK Bearer sk-saved-secret"}`))
+			return
+		}
+		w.Write([]byte(`{"data":[{"id":"saved-model"}]}`))
+	}))
+	defer gw1.Close()
+
+	var gw2LastAuth string
+	gw2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gw2LastAuth = r.Header.Get("Authorization")
+		if gw2LastAuth != "Bearer sk-candidate-secret" {
+			w.WriteHeader(401)
+			w.Write([]byte(`{"error":"RAW_UPSTREAM_LEAK Authorization: Bearer sk-candidate-secret BEGIN PRIVATE KEY"}`))
+			return
+		}
+		w.Write([]byte(`{"data":[{"id":"cand-b"},{"id":"cand-a"}]}`))
+	}))
+	defer gw2.Close()
+
+	// Seed saved settings on gw1 with Chat="guide" and Alias="saved-host".
+	if e := a.configure(Settings{
+		Alias: "saved-host", Base: gw1.URL, Model: "saved-model", Chat: "guide",
+		LocalAgent: "claude", Recent: 16, Theme: "light",
+	}, "sk-saved-secret", false); e != nil {
+		t.Fatal(e)
+	}
+
+	// Fetch models from candidate gw2 with candidate key -> succeeds without saving or mutating Chat/Alias/Base.
+	got, e := a.models(context.Background(), gw2.URL, "sk-candidate-secret")
+	if e != nil {
+		t.Fatalf("candidate models failed: %v", e)
+	}
+	if len(got) != 2 || got[0] != "cand-a" || got[1] != "cand-b" {
+		t.Fatalf("unexpected candidate models: %v", got)
+	}
+	s := a.settings()
+	if s.Base != gw1.URL || s.Model != "saved-model" || s.Chat != "guide" || s.Alias != "saved-host" || !s.HasKey {
+		t.Fatalf("models() unexpectedly modified saved settings: %+v", s)
+	}
+
+	// Fetch models from DIFFERENT candidate gw2 with blank key -> must NOT send saved gw1 key, and must sanitize error.
+	gw2LastAuth = ""
+	_, e = a.models(context.Background(), gw2.URL, "")
+	if e == nil {
+		t.Fatal("expected 401 error from gw2 without candidate key")
+	}
+	if gw2LastAuth != "" {
+		t.Fatalf("saved key leaked to different host: %q", gw2LastAuth)
+	}
+	for _, forbidden := range []string{"RAW_UPSTREAM_LEAK", "sk-saved-secret", "sk-candidate-secret", "Bearer", "PRIVATE KEY"} {
+		if strings.Contains(e.Error(), forbidden) {
+			t.Fatalf("error leaked sensitive/raw upstream content %q: %s", forbidden, e.Error())
+		}
+	}
+
+	// Fetch models from SAME base gw1 with blank key -> reuses saved key.
+	got, e = a.models(context.Background(), gw1.URL+"/", "")
+	if e != nil || len(got) != 1 || got[0] != "saved-model" {
+		t.Fatalf("expected saved key reuse for same base, got %v, %v", got, e)
+	}
+
+	// Non-loopback HTTP remains blocked.
+	if _, e := a.models(context.Background(), "http://192.168.1.5/v1", ""); e == nil {
+		t.Fatal("expected non-loopback HTTP to remain rejected")
+	}
+}
+
+func TestDecoupledSSHConnectAtomicAndFailurePreservesCache(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux fake SSH")
+	}
+	dir := t.TempDir()
+	a, e := openApp(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+
+	root := t.TempDir()
+	t.Setenv("PATH", root+":"+os.Getenv("PATH"))
+	traceFile := filepath.Join(root, "ssh_trace")
+	t.Setenv("FAKE_SSH_TRACE", traceFile)
+	fakeSSH := `#!/usr/bin/env python3
+import json, os, sys
+req = json.load(sys.stdin)
+alias = sys.argv[-2]
+with open(os.environ["FAKE_SSH_TRACE"], "a") as f:
+    f.write(alias + ":" + req["op"] + "\n")
+if alias == "host-fail-stderr":
+    sys.stderr.write("Permission denied (publickey) -----BEGIN OPENSSH PRIVATE KEY----- secret-key-material\n")
+    sys.exit(255)
+if alias == "host-fail-bridge":
+    print(json.dumps({"error": "RAW_BRIDGE_LEAK_TOKEN_XYZ"}))
+    sys.exit(0)
+if alias == "host-a":
+    if req["op"] == "nodes":
+        print(json.dumps({"alpha": {"freeMiB": 20480, "load1": 0.2, "agents": ["claude"], "projects": ["desk"]}}))
+    elif req["op"] == "list":
+        print(json.dumps([{"run": "a"*32, "steps": {"s1": {"state": "success", "output": "ok", "node": "alpha"}}}]))
+    sys.exit(0)
+if alias == "host-b":
+    if req["op"] == "nodes":
+        print(json.dumps({"beta": {"freeMiB": 40960, "load1": 0.5, "agents": ["codex"], "projects": ["desk"]}}))
+    elif req["op"] == "list":
+        print(json.dumps([]))
+    sys.exit(0)
+sys.exit(1)
+`
+	if e := os.WriteFile(filepath.Join(root, "ssh"), []byte(fakeSSH), 0700); e != nil {
+		t.Fatal(e)
+	}
+
+	// 1. Connect SSH while API is completely unconfigured -> succeeds atomically.
+	res, e := a.connectSSH(context.Background(), "host-a")
+	if e != nil {
+		t.Fatalf("connectSSH host-a failed: %v", e)
+	}
+	if res["alias"] != "host-a" {
+		t.Fatalf("unexpected connectSSH result: %v", res)
+	}
+	var nodesA M
+	var syncedA int64
+	var remoteA []Receipt
+	a.load("config", "nodes", &nodesA)
+	a.load("config", "synced", &syncedA)
+	a.load("config", "remote", &remoteA)
+	if a.settings().Alias != "host-a" || nodesA["alpha"] == nil || syncedA == 0 || len(remoteA) != 1 {
+		t.Fatalf("host-a state not atomically saved: alias=%q nodes=%v synced=%d remote=%d", a.settings().Alias, nodesA, syncedA, len(remoteA))
+	}
+
+	// 2. Failing SSH candidates (both stderr private key leak and bridge error leak) preserve previous alias and cache.
+	for _, bad := range []string{"host-fail-stderr", "host-fail-bridge"} {
+		_, e := a.connectSSH(context.Background(), bad)
+		if e == nil {
+			t.Fatalf("expected failure for %s", bad)
+		}
+		for _, forbidden := range []string{"OPENSSH PRIVATE KEY", "secret-key-material", "RAW_BRIDGE_LEAK_TOKEN_XYZ"} {
+			if strings.Contains(e.Error(), forbidden) {
+				t.Fatalf("SSH error leaked %q: %s", forbidden, e.Error())
+			}
+		}
+		var nodesAfter M
+		var syncedAfter int64
+		var remoteAfter []Receipt
+		a.load("config", "nodes", &nodesAfter)
+		a.load("config", "synced", &syncedAfter)
+		a.load("config", "remote", &remoteAfter)
+		if a.settings().Alias != "host-a" || nodesAfter["alpha"] == nil || syncedAfter != syncedA || len(remoteAfter) != 1 {
+			t.Fatalf("failed connectSSH(%s) clobbered previous SSH state: alias=%q nodes=%v synced=%d", bad, a.settings().Alias, nodesAfter, syncedAfter)
+		}
+	}
+
+	// 3. Configure API independently -> must NOT wipe SSH alias or cache.
+	if e := a.configureAPI(Settings{Chat: "api", LocalAgent: "claude", Base: "https://api.example.test/v1", Model: "m1"}, ""); e != nil {
+		t.Fatalf("configureAPI failed: %v", e)
+	}
+	if a.settings().Alias != "host-a" {
+		t.Fatalf("configureAPI overwrote SSH alias: %+v", a.settings())
+	}
+
+	// 4. Switch to host-b -> atomically updates alias + cache while preserving API settings.
+	if _, e := a.connectSSH(context.Background(), "host-b"); e != nil {
+		t.Fatalf("connectSSH host-b failed: %v", e)
+	}
+	// Restart App to verify persistence.
+	a.close()
+	a, e = openApp(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer a.close()
+	var nodesB M
+	a.load("config", "nodes", &nodesB)
+	s := a.settings()
+	if s.Alias != "host-b" || nodesB["beta"] == nil || nodesB["alpha"] != nil || s.Base != "https://api.example.test/v1" || s.Model != "m1" {
+		t.Fatalf("host-b or API settings did not persist cleanly across restart: s=%+v nodes=%v", s, nodesB)
+	}
+
+	// 5. Explicit disconnectSSH clears SSH alias and cache while keeping API settings.
+	if e := a.disconnectSSH(); e != nil {
+		t.Fatalf("disconnectSSH failed: %v", e)
+	}
+	var nodesCleared M
+	if a.load("config", "nodes", &nodesCleared) || a.settings().Alias != "" {
+		t.Fatalf("disconnectSSH did not clear alias/cache: alias=%q nodes=%v", a.settings().Alias, nodesCleared)
+	}
+	if a.settings().Base != "https://api.example.test/v1" || a.settings().Model != "m1" {
+		t.Fatalf("disconnectSSH clobbered API settings: %+v", a.settings())
+	}
+}

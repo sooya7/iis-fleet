@@ -28,14 +28,14 @@ func fail(w http.ResponseWriter, e error) {
 }
 
 type input struct {
-	Rounds, Minutes          int
-	Carry                    bool
-	ID, Text, Key, Op, Alias string
-	Project                  Project
-	Config                   Settings
-	Remove                   bool
-	Memory                   Entry
-	Run                      Run
+	Rounds, Minutes                int
+	Carry                          bool
+	ID, Text, Key, Op, Alias, Base string
+	Project                        Project
+	Config                         Settings
+	Remove                         bool
+	Memory                         Entry
+	Run                            Run
 }
 
 func (a *App) state() M {
@@ -101,8 +101,45 @@ func (a *App) api(ctx context.Context, op string, q input) (any, error) {
 			return nil, e
 		}
 		return a.settings(), nil
+	case "configureApi":
+		a.guard.Lock()
+		defer a.guard.Unlock()
+		if a.chat != nil {
+			return nil, errors.New("请等本轮回复结束")
+		}
+		if e := a.configureAPI(q.Config, strings.TrimSpace(q.Key)); e != nil {
+			return nil, e
+		}
+		return a.settings(), nil
+	case "clearKey":
+		a.guard.Lock()
+		defer a.guard.Unlock()
+		if a.chat != nil {
+			return nil, errors.New("请等本轮回复结束")
+		}
+		if e := a.clearKey(); e != nil {
+			return nil, e
+		}
+		return a.settings(), nil
+	case "configureGeneral":
+		a.guard.Lock()
+		defer a.guard.Unlock()
+		if a.chat != nil {
+			return nil, errors.New("请等本轮回复结束")
+		}
+		if e := a.configureGeneral(q.Config); e != nil {
+			return nil, e
+		}
+		return a.settings(), nil
 	case "models":
-		return a.models(ctx)
+		return a.models(ctx, q.Base, q.Key)
+	case "connectSsh":
+		return a.connectSSH(ctx, q.Alias)
+	case "disconnectSsh":
+		if e := a.disconnectSSH(); e != nil {
+			return nil, e
+		}
+		return a.settings(), nil
 	case "sync":
 		return true, a.syncRemote(ctx)
 	case "runs":

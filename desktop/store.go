@@ -149,6 +149,8 @@ func (a *App) settings() Settings {
 	s.HasKey = a.load("config", "secret", &secret) && len(secret) > 0
 	return s
 }
+var protectData = protect
+
 func (a *App) configure(s Settings, key string, remove bool) error {
 	old := a.settings()
 	s.Alias = strings.TrimSpace(s.Alias)
@@ -175,12 +177,12 @@ func (a *App) configure(s Settings, key string, remove bool) error {
 		return errors.New("未知主题")
 	}
 	if old.Base != s.Base && old.HasKey && key == "" && !remove {
-		return errors.New("更换服务地址时请重新填写密钥，或勾选清除旧密钥")
+		return errors.New("更换服务地址时请重新填写密钥，或先清除旧密钥")
 	}
 	var cipher []byte
 	var e error
 	if key != "" {
-		cipher, e = protect([]byte(key), true)
+		cipher, e = protectData([]byte(key), true)
 		if e != nil {
 			return errors.New("Windows 密钥保护不可用")
 		}
@@ -212,6 +214,92 @@ func (a *App) configure(s Settings, key string, remove bool) error {
 		data, _ := json.Marshal(s)
 		return b.Put([]byte("settings"), data)
 	})
+	if e != nil && old.Startup != s.Startup {
+		setStartup(old.Startup)
+	}
+	return e
+}
+
+func (a *App) configureAPI(s Settings, key string) error {
+	old := a.settings()
+	base := strings.TrimRight(strings.TrimSpace(s.Base), "/")
+	model := strings.TrimSpace(s.Model)
+	chat := strings.TrimSpace(s.Chat)
+	localAgent := strings.TrimSpace(s.LocalAgent)
+	if localAgent == "" {
+		localAgent = old.LocalAgent
+	}
+	if chat != "api" && chat != "guide" && chat != "local" {
+		return errors.New("不支持该聊天方式")
+	}
+	if !isNative(localAgent) {
+		return errors.New("不支持的本机 Agent")
+	}
+	if base != "" {
+		if e := checkURL(base); e != nil {
+			return e
+		}
+	}
+	if chat == "api" && (base == "" || model == "") {
+		return errors.New("请填写兼容接口地址和模型名")
+	}
+	if old.Base != base && old.HasKey && key == "" {
+		return errors.New("更换服务地址时请重新填写密钥，或先清除旧密钥")
+	}
+	var cipher []byte
+	var e error
+	if key != "" {
+		cipher, e = protectData([]byte(key), true)
+		if e != nil {
+			return errors.New("Windows 密钥保护不可用")
+		}
+	}
+	next := old
+	next.Chat = chat
+	next.LocalAgent = localAgent
+	next.Base = base
+	next.Model = model
+	next.HasKey = false
+	return a.db.Update(func(t *bolt.Tx) error {
+		b := t.Bucket([]byte("config"))
+		if key != "" {
+			data, _ := json.Marshal(cipher)
+			if e := b.Put([]byte("secret"), data); e != nil {
+				return e
+			}
+		}
+		data, _ := json.Marshal(next)
+		return b.Put([]byte("settings"), data)
+	})
+}
+
+func (a *App) clearKey() error {
+	return a.del("config", "secret")
+}
+
+func (a *App) configureGeneral(s Settings) error {
+	old := a.settings()
+	if s.Recent < 2 || s.Recent > 64 || len(s.Persona) > 12000 {
+		return errors.New("最近消息数量为 2 到 64 条")
+	}
+	if s.Theme != "dark" && s.Theme != "light" {
+		return errors.New("未知主题")
+	}
+	if old.Startup != s.Startup {
+		if e := setStartup(s.Startup); e != nil {
+			return e
+		}
+	}
+	next := old
+	next.Persona = s.Persona
+	next.Recent = s.Recent
+	next.Theme = s.Theme
+	next.Recall = s.Recall
+	next.ShareStatus = s.ShareStatus
+	next.Tray = s.Tray
+	next.Startup = s.Startup
+	next.HasKey = false
+	e := a.save("config", "settings", next)
 	if e != nil && old.Startup != s.Startup {
 		setStartup(old.Startup)
 	}
