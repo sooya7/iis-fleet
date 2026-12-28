@@ -136,4 +136,22 @@ jobs:
           if ($hash -notmatch '^[0-9A-F]{64}$') {
             throw "Unexpected SHA256 hash format: $hash"
           }
-          Write-Host "Verified non-empty Fleet.exe ($($exe.Length) bytes) SHA256=$hash"
+          $extractDir = Join-Path $env:RUNNER_TEMP "fleet-exe-res"
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          go run github.com/tc-hib/go-winres@v0.3.3 extract --dir $extractDir $exe.FullName
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract embedded resources from Fleet.exe" }
+          $extracted = Get-Content -LiteralPath (Join-Path $extractDir "winres.json") -Raw | ConvertFrom-Json
+          $manifest = $extracted.RT_MANIFEST.'#1'.'0409'
+          if ($manifest.'dpi-awareness' -ne 'per monitor v2') {
+            throw "Embedded Fleet.exe manifest dpi-awareness=$($manifest.'dpi-awareness'), want 'per monitor v2'"
+          }
+          if (-not $manifest.'high-resolution-scrolling-aware' -or -not $manifest.'ultra-high-resolution-scrolling-aware') {
+            throw "Embedded Fleet.exe manifest must enable high-resolution scrolling awareness"
+          }
+          $rawText = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($exe.FullName))
+          foreach ($token in @("permonitorv2,system", "highResolutionScrollingAware", "ultraHighResolutionScrollingAware", "asInvoker")) {
+            if (-not $rawText.Contains($token)) {
+              throw "Embedded Fleet.exe binary manifest XML missing expected token '$token'"
+            }
+          }
+          Write-Host "Verified non-empty Fleet.exe ($($exe.Length) bytes) SHA256=$hash and embedded PerMonitorV2 manifest"

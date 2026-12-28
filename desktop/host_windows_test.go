@@ -555,3 +555,393 @@ func TestWindowsHostGuardsTaskbarCreatedZeroAndReentrancy(t *testing.T) {
 		t.Fatal("window must remain alive after staying open")
 	}
 }
+
+func runnerPrimaryMonitor(t *testing.T) MonitorInfo {
+	t.Helper()
+	_, primary := sanitizeMonitors(nativeEnumMonitors())
+	if !primary.WorkArea.Valid() {
+		t.Fatalf("expected valid runner primary work area, got %+v", primary)
+	}
+	return primary
+}
+
+func TestWindowsHostRestoresSavedPlacementAndPreservesNormalAcrossMaxAndTray(t *testing.T) {
+	// Real Win32 window on the Windows runner's actual primary work area.
+	primary := runnerPrimaryMonitor(t)
+	work := primary.WorkArea
+
+	w1 := min(900, max(work.Width()-80, 320))
+	h1 := min(600, max(work.Height()-80, 240))
+	left1 := work.Left + 24
+	top1 := work.Top + 20
+
+	a := testApp(t)
+	setTraySetting(t, a, true)
+
+	// 1. Start window with saved normal bounds.
+	initialSaved := WindowPlacement{
+		Left:      left1,
+		Top:       top1,
+		Width:     w1,
+		Height:    h1,
+		DPI:       primary.DPI,
+		Maximized: false,
+	}
+	if err := a.saveWindowPlacement(initialSaved); err != nil {
+		t.Fatal(err)
+	}
+
+	hwnd, host := newTestWin32Host(t, a, nil)
+	resolved := resolveWindowPlacement(&initialSaved, []MonitorInfo{primary})
+	host.applyInitialPlacement(hwnd, resolved, false)
+
+	gotRect, ok := nativeGetWindowRect(hwnd)
+	if !ok {
+		t.Fatal("GetWindowRect failed after applyInitialPlacement")
+	}
+	if gotRect != resolved.Bounds {
+		t.Fatalf("startup bounds mismatch: got %+v, want %+v", gotRect, resolved.Bounds)
+	}
+
+	// 2. Move and resize the real Win32 window, then end size/move.
+	w2 := min(w1-20, work.Width()-40)
+	h2 := min(h1-20, work.Height()-40)
+	if w2 < 320 {
+		w2 = w1
+	}
+	if h2 < 240 {
+		h2 = h1
+	}
+	left2 := min(left1+16, work.Right-w2)
+	top2 := min(top1+14, work.Bottom-h2)
+	nativeSetWindowPos(hwnd, left2, top2, w2, h2, swpNoZOrder|swpNoActivate)
+	user.NewProc("SendMessageW").Call(hwnd, wmExitSizeMove, 0, 0)
+
+	movedRect, ok := nativeGetWindowRect(hwnd)
+	if !ok {
+		t.Fatal("GetWindowRect failed after move/resize")
+	}
+	savedAfterMove, ok := a.loadWindowPlacement()
+	if !ok {
+		t.Fatal("expected placement to be persisted after WM_EXITSIZEMOVE")
+	}
+	if savedAfterMove.Rect() != movedRect || savedAfterMove.Maximized {
+		t.Fatalf("persisted normal bounds mismatch after resize: got %+v, want rect %+v maximized=false", savedAfterMove, movedRect)
+	}
+
+	// 3. Maximize -> hide to tray -> reopen via tray -> verify normal bounds were NOT overwritten.
+	user.NewProc("ShowWindow").Call(hwnd, swShowMaximized)
+	if !isWindowZoomedWin(hwnd) {
+		t.Fatal("precondition: window should be maximized")
+	}
+	user.NewProc("SendMessageW").Call(hwnd, wmClose, 0, 0)
+	if isWindowVisibleWin(hwnd) {
+		t.Fatal("window should be hidden to tray")
+	}
+
+	savedWhileHidden, ok := a.loadWindowPlacement()
+	if !ok {
+		t.Fatal("expected placement persisted when hiding maximized window to tray")
+	}
+	if !savedWhileHidden.Maximized {
+		t.Fatalf("expected Maximized=true when hidden while maximized, got %+v", savedWhileHidden)
+	}
+	if savedWhileHidden.Rect() != movedRect {
+		t.Fatalf("maximizing/hiding corrupted saved normal bounds: got %+v, want %+v", savedWhileHidden.Rect(), movedRect)
+	}
+
+	// Reopen from tray: stays maximized and normal bounds remain intact.
+	user.NewProc("SendMessageW").Call(hwnd, trayCallback, 0, wmLButtonUp)
+	if !isWindowVisibleWin(hwnd) || !isWindowZoomedWin(hwnd) {
+		t.Fatalf("reopening maximized window from tray failed: visible=%v zoomed=%v", isWindowVisibleWin(hwnd), isWindowZoomedWin(hwnd))
+	}
+
+	// Restore to normal, then destroy/exit: persisted placement is normal with movedRect.
+	user.NewProc("ShowWindow").Call(hwnd, swRestore)
+	if isWindowZoomedWin(hwnd) {
+		t.Fatal("window should be restored to normal")
+	}
+	setTraySetting(t, a, false)
+	user.NewProc("SendMessageW").Call(hwnd, wmClose, 0, 0)
+	if isWindowAlive(hwnd) {
+		t.Fatal("window should be destroyed on exit")
+	}
+
+	savedOnExit, ok := a.loadWindowPlacement()
+	if !ok {
+		t.Fatal("expected placement persisted on exit")
+	}
+	if savedOnExit.Maximized || savedOnExit.Rect() != movedRect {
+		t.Fatalf("unexpected placement after restore+exit: got %+v, want normal rect %+v", savedOnExit, movedRect)
+	}
+
+	// 4. Simulate second startup with saved Maximized=true: window maximizes and keeps normal bounds.
+	savedOnExit.Maximized = true
+	if err := a.saveWindowPlacement(*savedOnExit); err != nil {
+		t.Fatal(err)
+	}
+	hwnd2, host2 := newTestWin32Host(t, a, nil)
+	loaded2, ok := a.loadWindowPlacement()
+	if !ok {
+		t.Fatal("failed to reload saved placement")
+	}
+	resolved2 := resolveWindowPlacement(loaded2, []MonitorInfo{primary})
+	host2.applyInitialPlacement(hwnd2, resolved2, false)
+	if !isWindowVisibleWin(hwnd2) || !isWindowZoomedWin(hwnd2) {
+		t.Fatalf("second startup did not restore maximized state: visible=%v zoomed=%v", isWindowVisibleWin(hwnd2), isWindowZoomedWin(hwnd2))
+	}
+	if host2.normalBounds != movedRect {
+		t.Fatalf("second startup lost normal bounds: got %+v, want %+v", host2.normalBounds, movedRect)
+	}
+}
+
+func TestWindowsHostDPIChangedAndMinMaxInfo(t *testing.T) {
+	a := testApp(t)
+	primary := runnerPrimaryMonitor(t)
+	work := primary.WorkArea
+
+	// Simulated small high-DPI monitor for WM_GETMINMAXINFO and WM_DPICHANGED verification.
+	smallW := min(720, max(work.Width()-40, 320))
+	smallH := min(500, max(work.Height()-40, 240))
+	smallMon := MonitorInfo{WorkArea: Rect{0, 0, smallW, smallH}, DPI: 144, Primary: true}
+	hwnd, host := newTestWin32Host(t, a, func(ops *windowsHostOps) {
+		ops.monitorForWindow = func(uintptr) MonitorInfo { return smallMon }
+		ops.monitorForRect = func(Rect) MonitorInfo { return smallMon }
+	})
+
+	// 1. WM_GETMINMAXINFO clamps minimum track size to the small monitor's work area.
+	var mmi winMinMaxInfo
+	user.NewProc("SendMessageW").Call(hwnd, wmGetMinMaxInfo, 0, uintptr(unsafe.Pointer(&mmi)))
+	if int(mmi.PtMinTrackSize.X) != smallW || int(mmi.PtMinTrackSize.Y) != smallH {
+		t.Fatalf("WM_GETMINMAXINFO did not clamp min track size to small work area: got %+v, want %dx%d", mmi.PtMinTrackSize, smallW, smallH)
+	}
+
+	// 2. WM_DPICHANGED preserves an already-valid suggested rect when normal and persists new DPI.
+	suggested := winRect{
+		Left:   int32(smallMon.WorkArea.Left),
+		Top:    int32(smallMon.WorkArea.Top),
+		Right:  int32(smallMon.WorkArea.Right),
+		Bottom: int32(smallMon.WorkArea.Bottom),
+	}
+	newDPI := uintptr(144 | (144 << 16))
+	ret, _, _ := user.NewProc("SendMessageW").Call(hwnd, wmDpiChanged, newDPI, uintptr(unsafe.Pointer(&suggested)))
+	if ret != 0 {
+		t.Fatalf("WM_DPICHANGED must return 0, got %d", ret)
+	}
+	gotRect, ok := nativeGetWindowRect(hwnd)
+	if !ok {
+		t.Fatal("GetWindowRect failed after WM_DPICHANGED")
+	}
+	if gotRect != suggested.toRect() {
+		t.Fatalf("WM_DPICHANGED did not apply valid suggested rect: got %+v, want %+v", gotRect, suggested.toRect())
+	}
+	if host.normalDPI != 144 {
+		t.Fatalf("expected normalDPI=144 after WM_DPICHANGED, got %d", host.normalDPI)
+	}
+	saved, ok := a.loadWindowPlacement()
+	if !ok || saved.Rect() != suggested.toRect() || saved.DPI != 144 || saved.Maximized {
+		t.Fatalf("unexpected persisted placement after WM_DPICHANGED: got %+v ok=%v, want rect=%+v dpi=144", saved, ok, suggested.toRect())
+	}
+
+	// 3. WM_DPICHANGED while maximized must not overwrite saved normalBounds.
+	user.NewProc("ShowWindow").Call(hwnd, swShowMaximized)
+	if !isWindowZoomedWin(hwnd) {
+		t.Fatal("precondition: window should be maximized")
+	}
+	bogusMaxSuggested := winRect{Left: 0, Top: 0, Right: 1920, Bottom: 1080}
+	user.NewProc("SendMessageW").Call(hwnd, wmDpiChanged, uintptr(192|(192<<16)), uintptr(unsafe.Pointer(&bogusMaxSuggested)))
+	if host.normalBounds != suggested.toRect() || host.normalDPI != 144 {
+		t.Fatalf("WM_DPICHANGED while maximized corrupted normal bounds: bounds=%+v dpi=%d", host.normalBounds, host.normalDPI)
+	}
+}
+
+func TestWindowsHostDPIChangedFitsToSimulatedWorkAreas(t *testing.T) {
+	// Native Win32 HWND tests with simulated smaller and negative-coordinate
+	// destination work areas (simulated monitor geometry on the single-monitor runner).
+	primary := runnerPrimaryMonitor(t)
+	work := primary.WorkArea
+
+	t.Run("oversized_offscreen_suggestion_clamped_to_smaller_work_area_and_persisted", func(t *testing.T) {
+		a := testApp(t)
+		smallW := min(720, max(work.Width()-80, 400))
+		smallH := min(500, max(work.Height()-80, 320))
+		smallDest := MonitorInfo{
+			WorkArea: Rect{Left: 0, Top: 0, Right: smallW, Bottom: smallH},
+			DPI:      144,
+			Primary:  true,
+		}
+
+		var queriedRect Rect
+		hwnd, host := newTestWin32Host(t, a, func(ops *windowsHostOps) {
+			ops.monitorForRect = func(r Rect) MonitorInfo {
+				queriedRect = r
+				return smallDest
+			}
+		})
+
+		oversized := winRect{
+			Left:   120,
+			Top:    -80,
+			Right:  int32(120 + smallW + 500),
+			Bottom: int32(-80 + smallH + 400),
+		}
+		ret, _, _ := user.NewProc("SendMessageW").Call(hwnd, wmDpiChanged, uintptr(144|(144<<16)), uintptr(unsafe.Pointer(&oversized)))
+		if ret != 0 {
+			t.Fatalf("WM_DPICHANGED must return 0, got %d", ret)
+		}
+		if queriedRect != oversized.toRect() {
+			t.Fatalf("destination monitor was not resolved for proposed rect: got %+v, want %+v", queriedRect, oversized.toRect())
+		}
+
+		gotRect, ok := nativeGetWindowRect(hwnd)
+		if !ok {
+			t.Fatal("GetWindowRect failed after WM_DPICHANGED")
+		}
+		if gotRect != smallDest.WorkArea {
+			t.Fatalf("oversized WM_DPICHANGED rect was not fitted to smaller work area: got %+v, want %+v", gotRect, smallDest.WorkArea)
+		}
+		if host.normalBounds != smallDest.WorkArea || host.normalDPI != 144 {
+			t.Fatalf("host normal state mismatch: bounds=%+v dpi=%d, want bounds=%+v dpi=144", host.normalBounds, host.normalDPI, smallDest.WorkArea)
+		}
+		saved, ok := a.loadWindowPlacement()
+		if !ok || saved.Rect() != smallDest.WorkArea || saved.DPI != 144 || saved.Maximized {
+			t.Fatalf("persisted placement mismatch after oversized WM_DPICHANGED: got %+v ok=%v, want %+v dpi=144", saved, ok, smallDest.WorkArea)
+		}
+	})
+
+	t.Run("negative_coordinate_work_area_preserves_valid_and_fits_offscreen_or_oversized", func(t *testing.T) {
+		a := testApp(t)
+		negW := min(960, max(work.Width()-40, 640))
+		negH := min(640, max(work.Height()-40, 480))
+		negWork := Rect{Left: -negW, Top: 0, Right: 0, Bottom: negH}
+		negDest := MonitorInfo{WorkArea: negWork, DPI: 96, Primary: false}
+
+		hwnd, host := newTestWin32Host(t, a, func(ops *windowsHostOps) {
+			ops.monitorForRect = func(Rect) MonitorInfo { return negDest }
+		})
+
+		minW, minH := minTrackSize(negWork, 96)
+		validW := min(max(minW, negW-80), negW)
+		validH := min(max(minH, negH-60), negH)
+		validLeft := negWork.Left + (negW-validW)/2
+		validTop := negWork.Top + (negH-validH)/2
+
+		// 1. Already-valid suggestion on negative-coordinate monitor is preserved without double scaling.
+		validSuggested := winRect{
+			Left:   int32(validLeft),
+			Top:    int32(validTop),
+			Right:  int32(validLeft + validW),
+			Bottom: int32(validTop + validH),
+		}
+		ret, _, _ := user.NewProc("SendMessageW").Call(hwnd, wmDpiChanged, uintptr(96|(96<<16)), uintptr(unsafe.Pointer(&validSuggested)))
+		if ret != 0 {
+			t.Fatalf("WM_DPICHANGED must return 0, got %d", ret)
+		}
+		gotRect, ok := nativeGetWindowRect(hwnd)
+		if !ok {
+			t.Fatal("GetWindowRect failed after valid negative-coord WM_DPICHANGED")
+		}
+		if gotRect != validSuggested.toRect() {
+			t.Fatalf("already-valid negative-coord suggestion altered: got %+v, want %+v", gotRect, validSuggested.toRect())
+		}
+		saved, ok := a.loadWindowPlacement()
+		if !ok || saved.Rect() != validSuggested.toRect() || saved.DPI != 96 {
+			t.Fatalf("persisted placement mismatch for valid negative-coord suggestion: got %+v ok=%v, want %+v", saved, ok, validSuggested.toRect())
+		}
+
+		// 2. Offscreen suggestion (left edge offscreen, title bar above top) is pulled inside without rescaling.
+		offscreenSuggested := winRect{
+			Left:   int32(negWork.Left - 140),
+			Top:    -90,
+			Right:  int32(negWork.Left - 140 + validW),
+			Bottom: int32(-90 + validH),
+		}
+		wantClamped := Rect{
+			Left:   negWork.Left,
+			Top:    negWork.Top,
+			Right:  negWork.Left + validW,
+			Bottom: negWork.Top + validH,
+		}
+		user.NewProc("SendMessageW").Call(hwnd, wmDpiChanged, uintptr(96|(96<<16)), uintptr(unsafe.Pointer(&offscreenSuggested)))
+		gotRect, ok = nativeGetWindowRect(hwnd)
+		if !ok {
+			t.Fatal("GetWindowRect failed after offscreen negative-coord WM_DPICHANGED")
+		}
+		if gotRect != wantClamped {
+			t.Fatalf("offscreen negative-coord suggestion not fitted cleanly: got %+v, want %+v", gotRect, wantClamped)
+		}
+		saved, ok = a.loadWindowPlacement()
+		if !ok || saved.Rect() != wantClamped || saved.DPI != 96 {
+			t.Fatalf("persisted placement mismatch for offscreen negative-coord suggestion: got %+v ok=%v, want %+v", saved, ok, wantClamped)
+		}
+
+		// 3. Oversized + offscreen suggestion at 144 DPI is clamped to the negative-coordinate work area.
+		negDest.DPI = 144
+		oversizedNeg := winRect{
+			Left:   int32(negWork.Left - 200),
+			Top:    -100,
+			Right:  120,
+			Bottom: int32(negWork.Bottom + 200),
+		}
+		user.NewProc("SendMessageW").Call(hwnd, wmDpiChanged, uintptr(144|(144<<16)), uintptr(unsafe.Pointer(&oversizedNeg)))
+		gotRect, ok = nativeGetWindowRect(hwnd)
+		if !ok {
+			t.Fatal("GetWindowRect failed after oversized negative-coord WM_DPICHANGED")
+		}
+		if gotRect != negWork {
+			t.Fatalf("oversized negative-coord suggestion not clamped to work area: got %+v, want %+v", gotRect, negWork)
+		}
+		if host.normalBounds != negWork || host.normalDPI != 144 {
+			t.Fatalf("host normal state mismatch: bounds=%+v dpi=%d, want %+v dpi=144", host.normalBounds, host.normalDPI, negWork)
+		}
+		saved, ok = a.loadWindowPlacement()
+		if !ok || saved.Rect() != negWork || saved.DPI != 144 || saved.Maximized {
+			t.Fatalf("persisted placement mismatch for oversized negative-coord suggestion: got %+v ok=%v, want %+v dpi=144", saved, ok, negWork)
+		}
+	})
+}
+
+func TestWindowsHostTrayReopenAfterSimulatedMonitorRemoval(t *testing.T) {
+	// Uses a real Win32 window on the runner with simulated monitor topology
+	// changes (cannot claim real physical dual-monitor verification).
+	a := testApp(t)
+	setTraySetting(t, a, true)
+
+	primary := runnerPrimaryMonitor(t)
+	surviving := MonitorInfo{WorkArea: primary.WorkArea, DPI: primary.DPI, Primary: true}
+	monitors := []MonitorInfo{
+		{WorkArea: Rect{-1920, 0, 0, 1040}, DPI: 144, Primary: false},
+		surviving,
+	}
+
+	hwnd, host := newTestWin32Host(t, a, func(ops *windowsHostOps) {
+		ops.enumMonitors = func() []MonitorInfo { return monitors }
+		ops.monitorForWindow = func(uintptr) MonitorInfo { return surviving }
+	})
+
+	// Hide to tray while recording normal bounds that belonged to the secondary monitor.
+	host.normalBounds = Rect{-1600, 120, -400, 880}
+	host.normalDPI = 144
+	host.maximized = false
+	user.NewProc("SendMessageW").Call(hwnd, wmClose, 0, 0)
+	if isWindowVisibleWin(hwnd) {
+		t.Fatal("window should be hidden in tray")
+	}
+
+	// Simulate unplugging the secondary negative-coordinate monitor before reopening.
+	monitors = []MonitorInfo{surviving}
+	user.NewProc("SendMessageW").Call(hwnd, trayCallback, 0, wmLButtonUp)
+
+	if !isWindowVisibleWin(hwnd) {
+		t.Fatal("window should be visible after tray reopen")
+	}
+	gotRect, ok := nativeGetWindowRect(hwnd)
+	if !ok {
+		t.Fatal("GetWindowRect failed after tray reopen")
+	}
+	if gotRect.Left < surviving.WorkArea.Left || gotRect.Top < surviving.WorkArea.Top ||
+		gotRect.Right > surviving.WorkArea.Right || gotRect.Bottom > surviving.WorkArea.Bottom {
+		t.Fatalf("reopened window %+v is outside surviving work area %+v", gotRect, surviving.WorkArea)
+	}
+}
+
