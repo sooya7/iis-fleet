@@ -554,6 +554,8 @@ async function action(act, x) {
       return reviewJob()
     case "detail":
       return detail(x)
+    case "retryPreview":
+      return openRetryPreview(x)
     case "reuse":
       return repeat(run.Steps, run.Title)
     case "resultChat":

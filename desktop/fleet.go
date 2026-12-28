@@ -41,14 +41,20 @@ type Step struct {
 type Result struct {
 	State, Output, Node, Agent string
 	Started, Checked           int64
+	ExecID                     string `json:",omitempty"`
+	ReusedFrom                 string `json:",omitempty"`
+	Workdir                    string `json:",omitempty"`
 }
 type Run struct {
 	ID, Title, Alias, Remote, State, Error string
 	At, Updated                            int64
 	Steps                                  []Step
 	Results                                map[string]Result
-	LoopID                                 string `json:",omitempty"`
-	BriefedState                           string `json:",omitempty"`
+	LoopID                                 string            `json:",omitempty"`
+	BriefedState                           string            `json:",omitempty"`
+	RetryOf                                string            `json:",omitempty"`
+	RetryFingerprint                       string            `json:",omitempty"`
+	ProjectPaths                           map[string]string `json:",omitempty"`
 }
 type Receipt struct {
 	Run   string

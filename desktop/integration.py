@@ -175,6 +175,21 @@ if key in ("UI_PHASED", "UI_QUIET", "UI_ISO_A", "UI_ISO_B", "UI_CANCEL"):
     if key == "UI_CANCEL":
         time.sleep(30)
         sys.exit(0)
+if key == "RETRY_UI_A":
+    print(json.dumps({"result": "RETRY_UI_RECEIPT_A_OK"}))
+    sys.exit(0)
+if key == "RETRY_UI_B":
+    sig_dir = pathlib.Path(os.environ["FLEET_UI_SIG_DIR"])
+    marker = sig_dir / "retry_ui_b.failed_once"
+    if not marker.exists():
+        marker.write_text("1")
+        sys.stderr.write("transient retry step b error\\n")
+        sys.exit(1)
+    print(json.dumps({"result": "RETRY_UI_RECEIPT_B_OK"}))
+    sys.exit(0)
+if key == "RETRY_UI_C":
+    print(json.dumps({"result": "RETRY_UI_RECEIPT_C_OK"}))
+    sys.exit(0)
 if "FAIL_STEP_MARKER" in raw:
     sys.stderr.write("RAW_ERR_SECRET_MARKER_8821\\n")
     sys.exit(1)
@@ -1081,6 +1096,133 @@ sys.exit(1)
             p.locator('.projectList .agentRow[data-project="draft-proj"] [data-act="dropProject"]').click()
             click('confirm')
             draft_proj_dir.rmdir()
+            # Safe Retry From Failed Step (Phase 1: local read-only multi-step workflow)
+            retry_proj_dir=Path(tempfile.mkdtemp(prefix='fleet-retry-ro-'))
+            retry_proj_real=str(retry_proj_dir.resolve())
+            go('hosts')
+            click('addProject')
+            p.locator('#dialog [name=ProjectName]').fill('retry-ro')
+            p.locator('#dialog [name=Path]').fill(str(retry_proj_dir))
+            click('saveProject')
+            expect(p.locator('.projectList .agentRow[data-project="retry-ro"]')).to_be_visible()
+            go('runs')
+            runs_before_retry_wf=p.locator('#runRows .runRow').count()
+            trace_before_retry_wf=len(claude_trace.read_text(encoding='utf-8').splitlines()) if claude_trace.exists() else 0
+            go('build')
+            click('reset')
+            p.locator('#jobTitle').fill('三步只读重试验收')
+            p.locator('[data-step="0"] [name=Node]').select_option('local')
+            p.locator('[data-step="0"] [name=Action]').select_option('ask')
+            p.locator('[data-step="0"] [name=Agent]').select_option('claude')
+            p.locator('[data-step="0"] [name=Project]').select_option('retry-ro')
+            p.locator('[data-step="0"] [name=Model]').fill('claude-sonnet-4-5')
+            p.locator('[data-step="0"] [name=Timeout]').fill('120')
+            p.locator('[data-step="0"] [name=Prompt]').fill('RETRY_UI_A 检查模块A')
+            click('addStep')
+            p.locator('[data-step="1"] [name=Node]').select_option('local')
+            p.locator('[data-step="1"] [name=Action]').select_option('ask')
+            p.locator('[data-step="1"] [name=Agent]').select_option('claude')
+            p.locator('[data-step="1"] [name=Project]').select_option('retry-ro')
+            p.locator('[data-step="1"] [name=Model]').fill('claude-sonnet-4-5')
+            p.locator('[data-step="1"] [name=Timeout]').fill('180')
+            p.locator('[data-step="1"] [name=dep0]').select_option('after')
+            p.locator('[data-step="1"] [name=Prompt]').fill('RETRY_UI_B 检查模块B')
+            click('addStep')
+            p.locator('[data-step="2"] [name=Node]').select_option('local')
+            p.locator('[data-step="2"] [name=Action]').select_option('ask')
+            p.locator('[data-step="2"] [name=Agent]').select_option('claude')
+            p.locator('[data-step="2"] [name=Project]').select_option('retry-ro')
+            p.locator('[data-step="2"] [name=Model]').fill('claude-haiku-4-5')
+            p.locator('[data-step="2"] [name=Timeout]').fill('90')
+            p.locator('[data-step="2"] [name=dep0]').select_option('include')
+            p.locator('[data-step="2"] [name=dep1]').select_option('include')
+            p.locator('[data-step="2"] [name=Prompt]').fill('RETRY_UI_C 汇总A与B')
+            click('review')
+            click('confirm')
+            expect(p.locator('#dialog')).to_contain_text('失败',timeout=12000)
+            expect(p.locator('#dialog [data-step-row="s1"]')).to_contain_text('已完成')
+            expect(p.locator('#dialog [data-step-row="s2"]')).to_contain_text('失败')
+            expect(p.locator('#dialog [data-step-row="s3"]')).to_contain_text('受阻')
+            orig_retry_run_id=p.locator('#dialog').get_attribute('data-run')
+            assert orig_retry_run_id
+            # Preview retry and CANCEL -> zero new runs, zero new CLI calls
+            expect(p.locator('#dialog [data-act="retryPreview"]')).to_be_visible()
+            p.locator('#dialog [data-act="retryPreview"]').click()
+            expect(p.locator('#dialog [data-retry-preview]')).to_be_visible()
+            expect(p.locator('#dialog [data-retry-step="s1"][data-retry-decision="reuse"]')).to_contain_text('复用已有收据')
+            expect(p.locator('#dialog [data-retry-step="s1"]')).to_contain_text(orig_retry_run_id[:8])
+            expect(p.locator('#dialog [data-retry-step="s2"][data-retry-decision="rerun"]')).to_contain_text('重新执行')
+            expect(p.locator('#dialog [data-retry-step="s2"]')).to_contain_text('claude-sonnet-4-5')
+            expect(p.locator('#dialog [data-retry-step="s2"]')).to_contain_text('180 秒')
+            expect(p.locator('#dialog [data-retry-step="s2"]')).to_contain_text(retry_proj_real)
+            expect(p.locator('#dialog [data-retry-step="s3"][data-retry-decision="rerun"]')).to_contain_text('重新执行')
+            expect(p.locator('#dialog [data-retry-step="s3"]')).to_contain_text('claude-haiku-4-5')
+            expect(p.locator('#dialog [data-retry-step="s3"]')).to_contain_text('传入 s1、s2 的结果')
+            shot_dir=os.environ.get('FLEET_RETRY_SCREENSHOT_DIR')
+            if shot_dir:
+                p.set_viewport_size(dict(width=1280,height=840))
+                p.screenshot(path=str(Path(shot_dir)/'retry-preview.png'))
+            trace_after_orig=len(claude_trace.read_text(encoding='utf-8').splitlines())
+            assert trace_after_orig==trace_before_retry_wf+2
+            p.locator('#dialog footer [data-act="close"]').click()
+            expect(p.locator('#dialog')).not_to_be_visible()
+            assert p.locator('#runRows .runRow').count()==runs_before_retry_wf+1
+            assert len(claude_trace.read_text(encoding='utf-8').splitlines())==trace_after_orig
+            # Open original run again, preview and CONFIRM retry
+            p.locator(f'#runRows .runRow[data-arg="{orig_retry_run_id}"]').click()
+            p.locator('#dialog [data-act="retryPreview"]').click()
+            expect(p.locator('#dialog [data-retry-preview]')).to_be_visible()
+            p.locator('#dialog footer [data-act="confirm"]').click()
+            expect(p.locator('#dialog')).to_contain_text('已完成',timeout=12000)
+            expect(p.locator('#dialog [data-step-row="s1"]')).to_contain_text('已复用原运行')
+            expect(p.locator('#dialog [data-step-row="s1"]')).to_contain_text('RETRY_UI_RECEIPT_A_OK')
+            expect(p.locator('#dialog [data-step-row="s2"]')).to_contain_text('RETRY_UI_RECEIPT_B_OK')
+            expect(p.locator('#dialog [data-step-row="s3"]')).to_contain_text('RETRY_UI_RECEIPT_C_OK')
+            expect(p.locator('#dialog [data-retry-of]')).to_contain_text(orig_retry_run_id[:8])
+            new_retry_run_id=p.locator('#dialog').get_attribute('data-run')
+            assert new_retry_run_id and new_retry_run_id!=orig_retry_run_id
+            if shot_dir:
+                p.screenshot(path=str(Path(shot_dir)/'retry-completed.png'))
+            # Verify CLI invocation counts: A=1, B=2, C=1 and C received A+B receipts with read-only & model preserved
+            retry_trace=[json.loads(line) for line in claude_trace.read_text(encoding='utf-8').splitlines()[trace_before_retry_wf:]]
+            assert len(retry_trace)==4, retry_trace
+            a_calls=[c for c in retry_trace if c['prompt'].startswith('RETRY_UI_A')]
+            b_calls=[c for c in retry_trace if c['prompt'].startswith('RETRY_UI_B')]
+            c_calls=[c for c in retry_trace if c['prompt'].startswith('RETRY_UI_C')]
+            assert len(a_calls)==1 and len(b_calls)==2 and len(c_calls)==1, (len(a_calls),len(b_calls),len(c_calls))
+            assert 'RETRY_UI_RECEIPT_A_OK' in c_calls[0]['prompt'] and 'RETRY_UI_RECEIPT_B_OK' in c_calls[0]['prompt'], c_calls[0]['prompt']
+            assert b_calls[1]['cwd']==retry_proj_real and c_calls[0]['cwd']==retry_proj_real
+            assert 'plan' in b_calls[1]['argv'] and 'acceptEdits' not in b_calls[1]['argv']
+            assert '--model' in b_calls[1]['argv'] and 'claude-sonnet-4-5' in b_calls[1]['argv']
+            assert '--model' in c_calls[0]['argv'] and 'claude-haiku-4-5' in c_calls[0]['argv']
+            # Jump back to original run via provenance link -> original run immutable
+            p.locator('#dialog [data-retry-of] [data-act="detail"]').click()
+            expect(p.locator('#dialog')).to_contain_text('失败')
+            expect(p.locator('#dialog [data-step-row="s2"]')).to_contain_text('失败')
+            expect(p.locator('#dialog [data-step-row="s3"]')).to_contain_text('受阻')
+            # Ordinary reuse still opens builder with all 3 steps without auto-running
+            p.locator('#dialog footer [data-act="reuse"]').click()
+            expect(p.locator('.step')).to_have_count(3)
+            # Remove project -> original run now explicitly shows ineligible notice (no fallback to desk)
+            go('hosts')
+            p.locator('.projectList .agentRow[data-project="retry-ro"] [data-act="dropProject"]').click()
+            click('confirm')
+            go('runs')
+            p.locator(f'#runRows .runRow[data-arg="{orig_retry_run_id}"]').click()
+            expect(p.locator('#dialog [data-retry-ineligible="1"]')).to_contain_text('已移除或未授权')
+            expect(p.locator('#dialog [data-act="retryPreview"]')).to_have_count(0)
+            click('close')
+            # Restart persistence: both original and retry runs remain viewable after reboot
+            stop()
+            boot()
+            go('runs')
+            expect(p.locator(f'#runRows .runRow[data-arg="{orig_retry_run_id}"]')).to_be_visible()
+            expect(p.locator(f'#runRows .runRow[data-arg="{new_retry_run_id}"]')).to_be_visible()
+            p.locator(f'#runRows .runRow[data-arg="{new_retry_run_id}"]').click()
+            expect(p.locator('#dialog [data-retry-of]')).to_contain_text(orig_retry_run_id[:8])
+            expect(p.locator('#dialog [data-step-row="s1"]')).to_contain_text('已复用原运行')
+            click('close')
+            retry_proj_dir.rmdir()
             for w,h in [(840,580),(1280,780),(1920,1080)]:
                 p.set_viewport_size(dict(width=w,height=h))
                 for tab in ['chat','hosts','settings','memory','build','runs']:

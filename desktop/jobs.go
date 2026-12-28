@@ -68,15 +68,25 @@ func (a *App) start(r Run) (string, error) {
 	a.guard.Lock()
 	defer a.guard.Unlock()
 	r.Alias = a.settings().Alias
+	projectPaths := map[string]string{}
 	for _, s := range r.Steps {
-		if s.Node == "local" && s.Action == "ask" {
-			if _, e := a.directory(s); e != nil {
+		if s.Node == "local" && s.Action != "health" {
+			cwd, e := a.directory(s)
+			if e != nil {
 				return "", e
+			}
+			if s.Project != "" && s.Project != "desk" {
+				projectPaths[s.Project] = cwd
 			}
 		}
 		if s.Node != "local" && r.Alias == "" {
 			return "", errors.New("请先配置控制端连接")
 		}
+	}
+	if len(projectPaths) > 0 {
+		r.ProjectPaths = projectPaths
+	} else {
+		r.ProjectPaths = nil
 	}
 	if a.quit.Err() != nil {
 		return "", errors.New("正在退出")
@@ -92,6 +102,8 @@ func (a *App) start(r Run) (string, error) {
 		return r.ID, nil
 	}
 	r.Remote = ""
+	r.RetryOf = ""
+	r.RetryFingerprint = ""
 	r.State = "running"
 	r.Error = ""
 	r.At = now()
@@ -137,6 +149,10 @@ func (a *App) spawn(r Run, resume bool) {
 		} else {
 			r.State = normalizeRunState(status(r.Results))
 		}
+		a.clearRunProgress(r.ID)
+		a.guard.Lock()
+		delete(a.workers, r.ID)
+		a.guard.Unlock()
 		a.recordRunBrief(&r)
 	}()
 }
@@ -228,6 +244,9 @@ func (a *App) remoteJob(ctx context.Context, r *Run, steps []Step, key string, r
 func (a *App) mixed(ctx context.Context, r *Run) error {
 	for i, s := range r.Steps {
 		r.Remote = ""
+		if prev, ok := r.Results[s.Name]; ok && prev.State == "success" && prev.ReusedFrom != "" {
+			continue
+		}
 		if ctx.Err() != nil {
 			r.Results[s.Name] = Result{State: "cancelled", Node: s.Node, Agent: s.Agent}
 			continue
@@ -248,7 +267,20 @@ func (a *App) mixed(ctx context.Context, r *Run) error {
 		}
 		s.After = nil
 		s.Include = nil
-		v := Result{State: "running", Node: s.Node, Agent: s.Agent, Started: time.Now().Unix()}
+		v := Result{State: "running", Node: s.Node, Agent: s.Agent, Started: time.Now().Unix(), ExecID: id()}
+		var resolvedWorkdir string
+		var workdirErr error
+		if s.Node == "local" && s.Action != "health" {
+			resolvedWorkdir, workdirErr = a.directory(s)
+			if workdirErr == nil && s.Project != "" && s.Project != "desk" {
+				if expectedPath, ok := r.ProjectPaths[s.Project]; ok && expectedPath != "" && resolvedWorkdir != expectedPath {
+					workdirErr = errors.New("项目目录已发生变化，已中止执行")
+				}
+			}
+			if workdirErr == nil {
+				v.Workdir = resolvedWorkdir
+			}
+		}
 		r.Results[s.Name] = v
 		if s.Node == "local" && s.Action != "health" {
 			a.startStepProgress(r.ID, s.Name, s.Node, s.Agent)
@@ -256,7 +288,11 @@ func (a *App) mixed(ctx context.Context, r *Run) error {
 			a.clearRunProgress(r.ID)
 		}
 		a.persist(r)
-		if len([]rune(s.Prompt)) > 32768 {
+		if workdirErr != nil {
+			a.clearRunProgress(r.ID)
+			v.State = "failed"
+			v.Output = workdirErr.Error()
+		} else if len([]rune(s.Prompt)) > 32768 {
 			a.clearRunProgress(r.ID)
 			v.State = "failed"
 			v.Output = "上游结果超过 32768 字符"
