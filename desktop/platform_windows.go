@@ -83,10 +83,155 @@ func setStartup(v bool) error {
 	}
 	return e
 }
-func reveal(h uintptr) {
-	user.NewProc("ShowWindow").Call(h, 9)
-	user.NewProc("SetForegroundWindow").Call(h)
+const (
+	wmNull            = 0x0000
+	wmDestroy         = 0x0002
+	wmClose           = 0x0010
+	wmQueryEndSession = 0x0011
+	wmEndSession      = 0x0016
+	wmLButtonUp       = 0x0202
+	wmLButtonDblClk   = 0x0203
+	wmRButtonUp       = 0x0205
+
+	swHide          = 0
+	swShowMaximized = 3
+	swShow          = 5
+	swRestore       = 9
+
+	trayCallback = 0x8029
+	trayCmdOpen  = 1
+	trayCmdExit  = 2
+
+	nimAdd    = 0
+	nimDelete = 2
+
+	tpmRightButton = 0x0002
+	tpmReturnCmd   = 0x0100
+
+	mbYesNo         = 0x00000004
+	mbIconWarning   = 0x00000030
+	mbDefButton2    = 0x00000100
+	mbSetForeground = 0x00010000
+	idYes           = 6
+)
+
+type windowsHostOps struct {
+	showWindow      func(h, cmd uintptr)
+	isIconic        func(h uintptr) bool
+	isZoomed        func(h uintptr) bool
+	isWindowVisible func(h uintptr) bool
+	setForeground   func(h uintptr)
+	postMessage     func(h, msg, wp, lp uintptr)
+	callWindowProc  func(prev, h, msg, wp, lp uintptr) uintptr
+	trackTrayMenu   func(h uintptr) uintptr
+	confirmQuit     func(h uintptr, work activeWorkSummary) bool
+	notifyTray      func(op uintptr) bool
+	destroyWindow   func(h uintptr)
 }
+
+func nativeMessageBox(owner uintptr, text, caption *uint16, flags uint32) uintptr {
+	ret, _, _ := user.NewProc("MessageBoxW").Call(owner, uintptr(unsafe.Pointer(text)), uintptr(unsafe.Pointer(caption)), uintptr(flags))
+	return ret
+}
+
+func confirmQuitWithBox(owner uintptr, text string, msgBox func(owner uintptr, text, caption *uint16, flags uint32) uintptr) bool {
+	textPtr, err := windows.UTF16PtrFromString(text)
+	if err != nil {
+		return false
+	}
+	captionPtr, err := windows.UTF16PtrFromString(title)
+	if err != nil {
+		return false
+	}
+	ret := msgBox(owner, textPtr, captionPtr, mbYesNo|mbIconWarning|mbDefButton2|mbSetForeground)
+	runtime.KeepAlive(textPtr)
+	runtime.KeepAlive(captionPtr)
+	return ret == idYes
+}
+
+func trackNativeTrayMenu(h uintptr, postMessage func(h, msg, wp, lp uintptr)) uintptr {
+	menu, _, _ := user.NewProc("CreatePopupMenu").Call()
+	if menu == 0 {
+		return 0
+	}
+	user.NewProc("AppendMenuW").Call(menu, 0, trayCmdOpen, ptr("打开 Fleet"))
+	user.NewProc("AppendMenuW").Call(menu, 0, trayCmdExit, ptr("退出"))
+	var pos struct{ X, Y int32 }
+	user.NewProc("GetCursorPos").Call(uintptr(unsafe.Pointer(&pos)))
+	user.NewProc("SetForegroundWindow").Call(h)
+	cmd, _, _ := user.NewProc("TrackPopupMenu").Call(menu, tpmRightButton|tpmReturnCmd, uintptr(pos.X), uintptr(pos.Y), 0, h, 0)
+	if postMessage != nil {
+		postMessage(h, wmNull, 0, 0)
+	}
+	user.NewProc("DestroyMenu").Call(menu)
+	return cmd
+}
+
+func defaultHostOps() windowsHostOps {
+	postMsg := func(h, msg, wp, lp uintptr) {
+		user.NewProc("PostMessageW").Call(h, msg, wp, lp)
+	}
+	isVisible := func(h uintptr) bool {
+		v, _, _ := user.NewProc("IsWindowVisible").Call(h)
+		return v != 0
+	}
+	return windowsHostOps{
+		showWindow: func(h, cmd uintptr) {
+			user.NewProc("ShowWindow").Call(h, cmd)
+		},
+		isIconic: func(h uintptr) bool {
+			v, _, _ := user.NewProc("IsIconic").Call(h)
+			return v != 0
+		},
+		isZoomed: func(h uintptr) bool {
+			v, _, _ := user.NewProc("IsZoomed").Call(h)
+			return v != 0
+		},
+		isWindowVisible: isVisible,
+		setForeground: func(h uintptr) {
+			user.NewProc("SetForegroundWindow").Call(h)
+		},
+		postMessage: postMsg,
+		callWindowProc: func(prev, h, msg, wp, lp uintptr) uintptr {
+			v, _, _ := user.NewProc("CallWindowProcW").Call(prev, h, msg, wp, lp)
+			return v
+		},
+		trackTrayMenu: func(h uintptr) uintptr {
+			return trackNativeTrayMenu(h, postMsg)
+		},
+		confirmQuit: func(h uintptr, work activeWorkSummary) bool {
+			owner := h
+			if owner != 0 && !isVisible(owner) {
+				owner = 0
+			}
+			return confirmQuitWithBox(owner, work.confirmQuitPrompt(), nativeMessageBox)
+		},
+	}
+}
+
+func revealCmd(iconic, zoomed bool) uintptr {
+	if iconic {
+		return swRestore
+	}
+	if zoomed {
+		return swShowMaximized
+	}
+	return swShow
+}
+
+func revealWindow(h uintptr, ops windowsHostOps) {
+	if h == 0 {
+		return
+	}
+	cmd := revealCmd(ops.isIconic(h), ops.isZoomed(h))
+	ops.showWindow(h, cmd)
+	ops.setForeground(h)
+}
+
+func reveal(h uintptr) {
+	revealWindow(h, defaultHostOps())
+}
+
 func activateExisting() bool {
 	h, _, _ := user.NewProc("FindWindowW").Call(ptr("webview"), ptr(title))
 	if h != 0 {
@@ -94,6 +239,88 @@ func activateExisting() bool {
 		return true
 	}
 	return false
+}
+
+type windowsHost struct {
+	app        *App
+	ops        windowsHostOps
+	restart    uintptr
+	previous   uintptr
+	added      bool
+	quitting   bool
+	confirming bool
+}
+
+func (h *windowsHost) shouldQuit(hwnd uintptr) bool {
+	if h.confirming {
+		return false
+	}
+	if h.app == nil {
+		return true
+	}
+	work := h.app.activeWork()
+	if !work.Active() {
+		return true
+	}
+	h.confirming = true
+	confirmed := false
+	if h.ops.confirmQuit != nil {
+		confirmed = h.ops.confirmQuit(hwnd, work)
+	}
+	h.confirming = false
+	return confirmed
+}
+
+func (h *windowsHost) wndProc(hwnd, msg, wp, lp uintptr) uintptr {
+	if h.restart != 0 && msg == h.restart {
+		if h.ops.notifyTray != nil {
+			h.added = h.ops.notifyTray(nimAdd)
+		}
+		return 0
+	}
+	switch msg {
+	case trayCallback:
+		switch lp {
+		case wmLButtonUp, wmLButtonDblClk:
+			revealWindow(hwnd, h.ops)
+		case wmRButtonUp:
+			if h.confirming || h.ops.trackTrayMenu == nil {
+				return 0
+			}
+			cmd := h.ops.trackTrayMenu(hwnd)
+			if cmd == trayCmdOpen {
+				revealWindow(hwnd, h.ops)
+			} else if cmd == trayCmdExit {
+				if h.shouldQuit(hwnd) {
+					h.quitting = true
+					if h.ops.destroyWindow != nil {
+						h.ops.destroyWindow(hwnd)
+					}
+				}
+			}
+		}
+		return 0
+	case wmClose:
+		if !h.quitting {
+			if h.added && h.app != nil && h.app.settings().Tray {
+				h.ops.showWindow(hwnd, swHide)
+				return 0
+			}
+			if !h.shouldQuit(hwnd) {
+				return 0
+			}
+			h.quitting = true
+		}
+	case wmEndSession:
+		if wp != 0 {
+			h.quitting = true
+		}
+	case wmDestroy:
+		if h.ops.notifyTray != nil {
+			h.ops.notifyTray(nimDelete)
+		}
+	}
+	return h.ops.callWindowProc(h.previous, hwnd, msg, wp, lp)
 }
 
 type notification struct {
@@ -134,8 +361,7 @@ func showApp(a *App, url string) {
 	if icon == 0 {
 		icon, _, _ = user.NewProc("LoadIconW").Call(0, 32512)
 	}
-	const callback = 0x8029
-	item := notification{Hwnd: hwnd, ID: 1, Flags: 7, Message: callback, Icon: icon}
+	item := notification{Hwnd: hwnd, ID: 1, Flags: 7, Message: trayCallback, Icon: icon}
 	item.Size = uint32(unsafe.Sizeof(item))
 	tip, _ := windows.UTF16FromString(title)
 	copy(item.Tip[:], tip)
@@ -144,52 +370,17 @@ func showApp(a *App, url string) {
 		return ret != 0
 	}
 	restart, _, _ := user.NewProc("RegisterWindowMessageW").Call(ptr("TaskbarCreated"))
-	var previous uintptr
-	quitting := false
-	added := false
-	proc := windows.NewCallback(func(h, msg, wp, lp uintptr) uintptr {
-		switch msg {
-		case restart:
-			added = notify(0)
-			return 0
-		case callback:
-			switch lp {
-			case 0x202, 0x203:
-				reveal(h)
-			case 0x205:
-				menu, _, _ := user.NewProc("CreatePopupMenu").Call()
-				user.NewProc("AppendMenuW").Call(menu, 0, 1, ptr("打开 Fleet"))
-				user.NewProc("AppendMenuW").Call(menu, 0, 2, ptr("退出"))
-				var pos struct{ X, Y int32 }
-				user.NewProc("GetCursorPos").Call(uintptr(unsafe.Pointer(&pos)))
-				user.NewProc("SetForegroundWindow").Call(h)
-				cmd, _, _ := user.NewProc("TrackPopupMenu").Call(menu, 0x102, uintptr(pos.X), uintptr(pos.Y), 0, h, 0)
-				user.NewProc("DestroyMenu").Call(menu)
-				if cmd == 1 {
-					reveal(h)
-				} else if cmd == 2 {
-					quitting = true
-					w.Destroy()
-				}
-			}
-			return 0
-		case 0x10:
-			if !quitting && added && a.settings().Tray {
-				user.NewProc("ShowWindow").Call(h, 0)
-				return 0
-			}
-		case 2:
-			notify(2)
-		}
-		v, _, _ := user.NewProc("CallWindowProcW").Call(previous, h, msg, wp, lp)
-		return v
-	})
-	previous, _, _ = user.NewProc("SetWindowLongPtrW").Call(hwnd, ^uintptr(3), proc)
-	if previous != 0 {
-		added = notify(0)
+	ops := defaultHostOps()
+	ops.notifyTray = notify
+	ops.destroyWindow = func(uintptr) { w.Destroy() }
+	host := &windowsHost{app: a, ops: ops, restart: restart}
+	proc := windows.NewCallback(host.wndProc)
+	host.previous, _, _ = user.NewProc("SetWindowLongPtrW").Call(hwnd, ^uintptr(3), proc)
+	if host.previous != 0 {
+		host.added = notify(nimAdd)
 	}
-	if added && len(os.Args) > 1 && os.Args[1] == "--background" {
-		user.NewProc("ShowWindow").Call(hwnd, 0)
+	if host.added && len(os.Args) > 1 && os.Args[1] == "--background" {
+		ops.showWindow(hwnd, swHide)
 	}
 	w.Navigate(url)
 	w.Run()
