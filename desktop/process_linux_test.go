@@ -27,6 +27,11 @@ func writeLocalStub(binDir, name, testExe string) error {
 	return os.WriteFile(filepath.Join(binDir, name), []byte(script), 0700)
 }
 
+func writeProgressStub(binDir, name, testExe string) error {
+	script := fmt.Sprintf("#!/bin/sh\nFLEET_PROGRESS_FIXTURE=1 exec %q -test.run=TestProgressFixtureHelper -- \"$@\"\n", testExe)
+	return os.WriteFile(filepath.Join(binDir, name), []byte(script), 0700)
+}
+
 func isProcessAlive(pid int) bool {
 	if pid <= 0 {
 		return false

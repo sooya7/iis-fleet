@@ -684,6 +684,7 @@ async function tick() {
       activity = await api("activity")
     state.runs = activity.runs.sort((a, b) => b.At - a.At)
     state.loops = activity.loops
+    state.progress = activity.progress || {}
     sidebar()
     if ((live() < before || !live()) && !busy) {
       await load()
@@ -706,7 +707,7 @@ async function tick() {
     ticking = false
   }
 }
-setInterval(() => tick().catch(issue), 1500)
+setInterval(() => tick().catch(issue), 1000)
 load()
   .then(() => {
     draft = state.draft || ""
