@@ -248,6 +248,23 @@ func nativeMonitorForWindow(h uintptr) MonitorInfo {
 	return primary
 }
 
+func nativeMonitorForRect(r Rect) MonitorInfo {
+	if r.Valid() {
+		rc := winRect{
+			Left:   int32(r.Left),
+			Top:    int32(r.Top),
+			Right:  int32(r.Right),
+			Bottom: int32(r.Bottom),
+		}
+		hMon, _, _ := user.NewProc("MonitorFromRect").Call(uintptr(unsafe.Pointer(&rc)), monitorDefaultToNearest)
+		if info, ok := nativeMonitorInfo(hMon); ok {
+			return info
+		}
+	}
+	_, primary := sanitizeMonitors(nativeEnumMonitors())
+	return primary
+}
+
 func nativeGetWindowRect(h uintptr) (Rect, bool) {
 	if h == 0 {
 		return Rect{}, false
@@ -310,6 +327,7 @@ type windowsHostOps struct {
 	getWindowDPI     func(h uintptr) int
 	enumMonitors     func() []MonitorInfo
 	monitorForWindow func(h uintptr) MonitorInfo
+	monitorForRect   func(r Rect) MonitorInfo
 }
 
 func nativeMessageBox(owner uintptr, text, caption *uint16, flags uint32) uintptr {
@@ -394,6 +412,7 @@ func defaultHostOps() windowsHostOps {
 		getWindowDPI:     nativeWindowDPI,
 		enumMonitors:     nativeEnumMonitors,
 		monitorForWindow: nativeMonitorForWindow,
+		monitorForRect:   nativeMonitorForRect,
 	}
 }
 
@@ -437,11 +456,35 @@ type windowsHost struct {
 	added        bool
 	quitting     bool
 	confirming   bool
-	applying     bool
-	normalBounds Rect
-	normalDPI    int
-	maximized    bool
-	lastSaved    *WindowPlacement
+	applying       bool
+	pendingMonitor *MonitorInfo
+	normalBounds   Rect
+	normalDPI      int
+	maximized      bool
+	lastSaved      *WindowPlacement
+}
+
+func (h *windowsHost) destinationMonitorForRect(hwnd uintptr, r Rect) (MonitorInfo, bool) {
+	if h.ops.monitorForRect != nil {
+		if mon := h.ops.monitorForRect(r); mon.WorkArea.Valid() {
+			return mon, true
+		}
+	}
+	if h.ops.enumMonitors != nil {
+		if monitors := h.ops.enumMonitors(); len(monitors) > 0 {
+			validMonitors, primary := sanitizeMonitors(monitors)
+			if mon, ok := pickIntersectingMonitor(r, validMonitors); ok {
+				return mon, true
+			}
+			return primary, true
+		}
+	}
+	if h.ops.monitorForWindow != nil {
+		if mon := h.ops.monitorForWindow(hwnd); mon.WorkArea.Valid() {
+			return mon, true
+		}
+	}
+	return MonitorInfo{}, false
 }
 
 func (h *windowsHost) currentDPI(hwnd uintptr) int {
@@ -622,11 +665,21 @@ func (h *windowsHost) wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 	switch msg {
 	case wmGetMinMaxInfo:
 		ret := h.ops.callWindowProc(h.previous, hwnd, msg, wp, lp)
-		if lp != 0 && h.ops.monitorForWindow != nil {
-			mon := h.ops.monitorForWindow(hwnd)
-			minW, minH := minTrackSize(mon.WorkArea, mon.DPI)
-			mmi := (*winMinMaxInfo)(lparamPtr(lp))
-			mmi.PtMinTrackSize = winPoint{X: int32(minW), Y: int32(minH)}
+		if lp != 0 {
+			var mon MonitorInfo
+			hasMon := false
+			if h.pendingMonitor != nil && h.pendingMonitor.WorkArea.Valid() {
+				mon = *h.pendingMonitor
+				hasMon = true
+			} else if h.ops.monitorForWindow != nil {
+				mon = h.ops.monitorForWindow(hwnd)
+				hasMon = mon.WorkArea.Valid()
+			}
+			if hasMon {
+				minW, minH := minTrackSize(mon.WorkArea, mon.DPI)
+				mmi := (*winMinMaxInfo)(lparamPtr(lp))
+				mmi.PtMinTrackSize = winPoint{X: int32(minW), Y: int32(minH)}
+			}
 		}
 		return ret
 	case wmDpiChanged:
@@ -634,9 +687,26 @@ func (h *windowsHost) wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		if lp != 0 && !h.ops.isZoomed(hwnd) && !h.ops.isIconic(hwnd) {
 			suggested := (*winRect)(lparamPtr(lp)).toRect()
 			if suggested.Valid() && h.ops.setWindowPos != nil {
+				destMon, hasDest := h.destinationMonitorForRect(hwnd, suggested)
+				applied := suggested
+				if hasDest {
+					applied = fitSuggestedDPIRect(suggested, destMon.WorkArea)
+				}
 				h.applying = true
-				h.ops.setWindowPos(hwnd, suggested.Left, suggested.Top, suggested.Width(), suggested.Height(), swpNoZOrder|swpNoActivate)
-				h.normalBounds = suggested
+				if hasDest {
+					mon := destMon
+					mon.DPI = newDPI
+					h.pendingMonitor = &mon
+				}
+				h.ops.setWindowPos(hwnd, applied.Left, applied.Top, applied.Width(), applied.Height(), swpNoZOrder|swpNoActivate)
+				h.pendingMonitor = nil
+				if h.ops.getWindowRect != nil {
+					if actual, ok := h.ops.getWindowRect(hwnd); ok && actual.Valid() &&
+						absInt(actual.Left) <= maxAbsSavedCoord && absInt(actual.Top) <= maxAbsSavedCoord {
+						applied = actual
+					}
+				}
+				h.normalBounds = applied
 				h.normalDPI = newDPI
 				h.maximized = false
 				h.applying = false

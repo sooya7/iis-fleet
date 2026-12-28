@@ -268,3 +268,61 @@ func TestWindowPlacementPersistenceMinimalAndIsolatedFromSettings(t *testing.T) 
 		}
 	}
 }
+
+func TestFitSuggestedDPIRect(t *testing.T) {
+	t.Run("preserves_already_valid_suggestion_without_rescaling", func(t *testing.T) {
+		work := Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1040}
+		suggested := Rect{Left: 180, Top: 90, Right: 1480, Bottom: 910}
+		got := fitSuggestedDPIRect(suggested, work)
+		if got != suggested {
+			t.Fatalf("already-valid suggestion was modified: got %+v, want %+v", got, suggested)
+		}
+	})
+
+	t.Run("preserves_already_valid_suggestion_on_negative_coord_monitor", func(t *testing.T) {
+		work := Rect{Left: -1920, Top: 0, Right: 0, Bottom: 1040}
+		suggested := Rect{Left: -1600, Top: 120, Right: -400, Bottom: 880}
+		got := fitSuggestedDPIRect(suggested, work)
+		if got != suggested {
+			t.Fatalf("already-valid negative-coord suggestion was modified: got %+v, want %+v", got, suggested)
+		}
+	})
+
+	t.Run("clamps_oversized_suggestion_on_smaller_newly_scaled_display", func(t *testing.T) {
+		// e.g. 1080p display switched to 200% or smaller laptop display with bottom taskbar.
+		work := Rect{Left: 0, Top: 0, Right: 1366, Bottom: 728}
+		suggested := Rect{Left: 100, Top: 60, Right: 1900, Bottom: 1260}
+		got := fitSuggestedDPIRect(suggested, work)
+		assertInsideWorkArea(t, got, work)
+		if got != work {
+			t.Fatalf("expected oversized suggestion clamped to work area %+v, got %+v", work, got)
+		}
+	})
+
+	t.Run("pulls_offscreen_title_bar_and_controls_back_into_negative_work_area_without_rescaling", func(t *testing.T) {
+		work := Rect{Left: -1280, Top: 0, Right: 0, Bottom: 680}
+		// 900x580 fits in 1280x680, but title bar is above top (-80) and left edge is offscreen (-1420).
+		suggested := Rect{Left: -1420, Top: -80, Right: -520, Bottom: 500}
+		got := fitSuggestedDPIRect(suggested, work)
+		assertInsideWorkArea(t, got, work)
+		want := Rect{Left: -1280, Top: 0, Right: -380, Bottom: 580}
+		if got != want {
+			t.Fatalf("unexpected fitted negative-coord rect: got %+v, want %+v", got, want)
+		}
+		if got.Width() != suggested.Width() || got.Height() != suggested.Height() {
+			t.Fatalf("must not double-scale fitting dimensions: got %dx%d, want %dx%d",
+				got.Width(), got.Height(), suggested.Width(), suggested.Height())
+		}
+	})
+
+	t.Run("pulls_completely_outside_suggestion_into_destination_work_area", func(t *testing.T) {
+		work := Rect{Left: 0, Top: 0, Right: 1280, Bottom: 680}
+		suggested := Rect{Left: 1600, Top: 900, Right: 2500, Bottom: 1460}
+		got := fitSuggestedDPIRect(suggested, work)
+		assertInsideWorkArea(t, got, work)
+		want := Rect{Left: 380, Top: 120, Right: 1280, Bottom: 680}
+		if got != want {
+			t.Fatalf("unexpected fitted rect: got %+v, want %+v", got, want)
+		}
+	})
+}

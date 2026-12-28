@@ -318,3 +318,22 @@ func ensureVisibleOnMonitors(bounds Rect, dpi int, maximized bool, monitors []Mo
 	needsMove := resolved.Bounds != bounds
 	return resolved, needsMove
 }
+
+// fitSuggestedDPIRect fits a WM_DPICHANGED suggested window rectangle into the
+// destination monitor's work area without re-scaling its dimensions.
+// Suggestions already inside workArea are preserved unchanged.
+func fitSuggestedDPIRect(suggested, workArea Rect) Rect {
+	if !suggested.Valid() || !workArea.Valid() {
+		return suggested
+	}
+	w := min(suggested.Width(), workArea.Width())
+	h := min(suggested.Height(), workArea.Height())
+	left := clampInt(suggested.Left, workArea.Left, workArea.Right-w)
+	top := clampInt(suggested.Top, workArea.Top, workArea.Bottom-h)
+	return Rect{
+		Left:   left,
+		Top:    top,
+		Right:  left + w,
+		Bottom: top + h,
+	}
+}

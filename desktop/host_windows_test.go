@@ -700,27 +700,28 @@ func TestWindowsHostDPIChangedAndMinMaxInfo(t *testing.T) {
 	primary := runnerPrimaryMonitor(t)
 	work := primary.WorkArea
 
-	// Simulated small high-DPI monitor for WM_GETMINMAXINFO verification.
-	smallMon := MonitorInfo{WorkArea: Rect{0, 0, 720, 500}, DPI: 144, Primary: true}
+	// Simulated small high-DPI monitor for WM_GETMINMAXINFO and WM_DPICHANGED verification.
+	smallW := min(720, max(work.Width()-40, 320))
+	smallH := min(500, max(work.Height()-40, 240))
+	smallMon := MonitorInfo{WorkArea: Rect{0, 0, smallW, smallH}, DPI: 144, Primary: true}
 	hwnd, host := newTestWin32Host(t, a, func(ops *windowsHostOps) {
 		ops.monitorForWindow = func(uintptr) MonitorInfo { return smallMon }
+		ops.monitorForRect = func(Rect) MonitorInfo { return smallMon }
 	})
 
 	// 1. WM_GETMINMAXINFO clamps minimum track size to the small monitor's work area.
 	var mmi winMinMaxInfo
 	user.NewProc("SendMessageW").Call(hwnd, wmGetMinMaxInfo, 0, uintptr(unsafe.Pointer(&mmi)))
-	if mmi.PtMinTrackSize.X != 720 || mmi.PtMinTrackSize.Y != 500 {
-		t.Fatalf("WM_GETMINMAXINFO did not clamp min track size to small work area: got %+v, want 720x500", mmi.PtMinTrackSize)
+	if int(mmi.PtMinTrackSize.X) != smallW || int(mmi.PtMinTrackSize.Y) != smallH {
+		t.Fatalf("WM_GETMINMAXINFO did not clamp min track size to small work area: got %+v, want %dx%d", mmi.PtMinTrackSize, smallW, smallH)
 	}
 
-	// 2. WM_DPICHANGED applies the suggested rect when normal and persists new DPI.
-	suggestedW := min(760, max(work.Width()-60, 320))
-	suggestedH := min(540, max(work.Height()-60, 240))
+	// 2. WM_DPICHANGED preserves an already-valid suggested rect when normal and persists new DPI.
 	suggested := winRect{
-		Left:   int32(work.Left + 30),
-		Top:    int32(work.Top + 25),
-		Right:  int32(work.Left + 30 + suggestedW),
-		Bottom: int32(work.Top + 25 + suggestedH),
+		Left:   int32(smallMon.WorkArea.Left),
+		Top:    int32(smallMon.WorkArea.Top),
+		Right:  int32(smallMon.WorkArea.Right),
+		Bottom: int32(smallMon.WorkArea.Bottom),
 	}
 	newDPI := uintptr(144 | (144 << 16))
 	ret, _, _ := user.NewProc("SendMessageW").Call(hwnd, wmDpiChanged, newDPI, uintptr(unsafe.Pointer(&suggested)))
@@ -732,10 +733,14 @@ func TestWindowsHostDPIChangedAndMinMaxInfo(t *testing.T) {
 		t.Fatal("GetWindowRect failed after WM_DPICHANGED")
 	}
 	if gotRect != suggested.toRect() {
-		t.Fatalf("WM_DPICHANGED did not apply suggested rect: got %+v, want %+v", gotRect, suggested.toRect())
+		t.Fatalf("WM_DPICHANGED did not apply valid suggested rect: got %+v, want %+v", gotRect, suggested.toRect())
 	}
 	if host.normalDPI != 144 {
 		t.Fatalf("expected normalDPI=144 after WM_DPICHANGED, got %d", host.normalDPI)
+	}
+	saved, ok := a.loadWindowPlacement()
+	if !ok || saved.Rect() != suggested.toRect() || saved.DPI != 144 || saved.Maximized {
+		t.Fatalf("unexpected persisted placement after WM_DPICHANGED: got %+v ok=%v, want rect=%+v dpi=144", saved, ok, suggested.toRect())
 	}
 
 	// 3. WM_DPICHANGED while maximized must not overwrite saved normalBounds.
@@ -748,6 +753,152 @@ func TestWindowsHostDPIChangedAndMinMaxInfo(t *testing.T) {
 	if host.normalBounds != suggested.toRect() || host.normalDPI != 144 {
 		t.Fatalf("WM_DPICHANGED while maximized corrupted normal bounds: bounds=%+v dpi=%d", host.normalBounds, host.normalDPI)
 	}
+}
+
+func TestWindowsHostDPIChangedFitsToSimulatedWorkAreas(t *testing.T) {
+	// Native Win32 HWND tests with simulated smaller and negative-coordinate
+	// destination work areas (simulated monitor geometry on the single-monitor runner).
+	primary := runnerPrimaryMonitor(t)
+	work := primary.WorkArea
+
+	t.Run("oversized_offscreen_suggestion_clamped_to_smaller_work_area_and_persisted", func(t *testing.T) {
+		a := testApp(t)
+		smallW := min(720, max(work.Width()-80, 400))
+		smallH := min(500, max(work.Height()-80, 320))
+		smallDest := MonitorInfo{
+			WorkArea: Rect{Left: 0, Top: 0, Right: smallW, Bottom: smallH},
+			DPI:      144,
+			Primary:  true,
+		}
+
+		var queriedRect Rect
+		hwnd, host := newTestWin32Host(t, a, func(ops *windowsHostOps) {
+			ops.monitorForRect = func(r Rect) MonitorInfo {
+				queriedRect = r
+				return smallDest
+			}
+		})
+
+		oversized := winRect{
+			Left:   120,
+			Top:    -80,
+			Right:  int32(120 + smallW + 500),
+			Bottom: int32(-80 + smallH + 400),
+		}
+		ret, _, _ := user.NewProc("SendMessageW").Call(hwnd, wmDpiChanged, uintptr(144|(144<<16)), uintptr(unsafe.Pointer(&oversized)))
+		if ret != 0 {
+			t.Fatalf("WM_DPICHANGED must return 0, got %d", ret)
+		}
+		if queriedRect != oversized.toRect() {
+			t.Fatalf("destination monitor was not resolved for proposed rect: got %+v, want %+v", queriedRect, oversized.toRect())
+		}
+
+		gotRect, ok := nativeGetWindowRect(hwnd)
+		if !ok {
+			t.Fatal("GetWindowRect failed after WM_DPICHANGED")
+		}
+		if gotRect != smallDest.WorkArea {
+			t.Fatalf("oversized WM_DPICHANGED rect was not fitted to smaller work area: got %+v, want %+v", gotRect, smallDest.WorkArea)
+		}
+		if host.normalBounds != smallDest.WorkArea || host.normalDPI != 144 {
+			t.Fatalf("host normal state mismatch: bounds=%+v dpi=%d, want bounds=%+v dpi=144", host.normalBounds, host.normalDPI, smallDest.WorkArea)
+		}
+		saved, ok := a.loadWindowPlacement()
+		if !ok || saved.Rect() != smallDest.WorkArea || saved.DPI != 144 || saved.Maximized {
+			t.Fatalf("persisted placement mismatch after oversized WM_DPICHANGED: got %+v ok=%v, want %+v dpi=144", saved, ok, smallDest.WorkArea)
+		}
+	})
+
+	t.Run("negative_coordinate_work_area_preserves_valid_and_fits_offscreen_or_oversized", func(t *testing.T) {
+		a := testApp(t)
+		negW := min(960, max(work.Width()-40, 640))
+		negH := min(640, max(work.Height()-40, 480))
+		negWork := Rect{Left: -negW, Top: 0, Right: 0, Bottom: negH}
+		negDest := MonitorInfo{WorkArea: negWork, DPI: 96, Primary: false}
+
+		hwnd, host := newTestWin32Host(t, a, func(ops *windowsHostOps) {
+			ops.monitorForRect = func(Rect) MonitorInfo { return negDest }
+		})
+
+		minW, minH := minTrackSize(negWork, 96)
+		validW := min(max(minW, negW-80), negW)
+		validH := min(max(minH, negH-60), negH)
+		validLeft := negWork.Left + (negW-validW)/2
+		validTop := negWork.Top + (negH-validH)/2
+
+		// 1. Already-valid suggestion on negative-coordinate monitor is preserved without double scaling.
+		validSuggested := winRect{
+			Left:   int32(validLeft),
+			Top:    int32(validTop),
+			Right:  int32(validLeft + validW),
+			Bottom: int32(validTop + validH),
+		}
+		ret, _, _ := user.NewProc("SendMessageW").Call(hwnd, wmDpiChanged, uintptr(96|(96<<16)), uintptr(unsafe.Pointer(&validSuggested)))
+		if ret != 0 {
+			t.Fatalf("WM_DPICHANGED must return 0, got %d", ret)
+		}
+		gotRect, ok := nativeGetWindowRect(hwnd)
+		if !ok {
+			t.Fatal("GetWindowRect failed after valid negative-coord WM_DPICHANGED")
+		}
+		if gotRect != validSuggested.toRect() {
+			t.Fatalf("already-valid negative-coord suggestion altered: got %+v, want %+v", gotRect, validSuggested.toRect())
+		}
+		saved, ok := a.loadWindowPlacement()
+		if !ok || saved.Rect() != validSuggested.toRect() || saved.DPI != 96 {
+			t.Fatalf("persisted placement mismatch for valid negative-coord suggestion: got %+v ok=%v, want %+v", saved, ok, validSuggested.toRect())
+		}
+
+		// 2. Offscreen suggestion (left edge offscreen, title bar above top) is pulled inside without rescaling.
+		offscreenSuggested := winRect{
+			Left:   int32(negWork.Left - 140),
+			Top:    -90,
+			Right:  int32(negWork.Left - 140 + validW),
+			Bottom: int32(-90 + validH),
+		}
+		wantClamped := Rect{
+			Left:   negWork.Left,
+			Top:    negWork.Top,
+			Right:  negWork.Left + validW,
+			Bottom: negWork.Top + validH,
+		}
+		user.NewProc("SendMessageW").Call(hwnd, wmDpiChanged, uintptr(96|(96<<16)), uintptr(unsafe.Pointer(&offscreenSuggested)))
+		gotRect, ok = nativeGetWindowRect(hwnd)
+		if !ok {
+			t.Fatal("GetWindowRect failed after offscreen negative-coord WM_DPICHANGED")
+		}
+		if gotRect != wantClamped {
+			t.Fatalf("offscreen negative-coord suggestion not fitted cleanly: got %+v, want %+v", gotRect, wantClamped)
+		}
+		saved, ok = a.loadWindowPlacement()
+		if !ok || saved.Rect() != wantClamped || saved.DPI != 96 {
+			t.Fatalf("persisted placement mismatch for offscreen negative-coord suggestion: got %+v ok=%v, want %+v", saved, ok, wantClamped)
+		}
+
+		// 3. Oversized + offscreen suggestion at 144 DPI is clamped to the negative-coordinate work area.
+		negDest.DPI = 144
+		oversizedNeg := winRect{
+			Left:   int32(negWork.Left - 200),
+			Top:    -100,
+			Right:  120,
+			Bottom: int32(negWork.Bottom + 200),
+		}
+		user.NewProc("SendMessageW").Call(hwnd, wmDpiChanged, uintptr(144|(144<<16)), uintptr(unsafe.Pointer(&oversizedNeg)))
+		gotRect, ok = nativeGetWindowRect(hwnd)
+		if !ok {
+			t.Fatal("GetWindowRect failed after oversized negative-coord WM_DPICHANGED")
+		}
+		if gotRect != negWork {
+			t.Fatalf("oversized negative-coord suggestion not clamped to work area: got %+v, want %+v", gotRect, negWork)
+		}
+		if host.normalBounds != negWork || host.normalDPI != 144 {
+			t.Fatalf("host normal state mismatch: bounds=%+v dpi=%d, want %+v dpi=144", host.normalBounds, host.normalDPI, negWork)
+		}
+		saved, ok = a.loadWindowPlacement()
+		if !ok || saved.Rect() != negWork || saved.DPI != 144 || saved.Maximized {
+			t.Fatalf("persisted placement mismatch for oversized negative-coord suggestion: got %+v ok=%v, want %+v dpi=144", saved, ok, negWork)
+		}
+	})
 }
 
 func TestWindowsHostTrayReopenAfterSimulatedMonitorRemoval(t *testing.T) {
