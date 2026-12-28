@@ -323,23 +323,108 @@ function editMemo(m = {}) {
   )
   $("#memoryText").focus()
 }
-async function historyBox() {
-  allMessages = await api("history")
-  modal("查找聊天记录", searchBox("historySearch", "", "搜索整个会话") + '<div id="historyRows"></div>')
-  historyRows("")
-  $("#historySearch").focus()
+function isHistoryDialogOpen() {
+  const d = $("#dialog")
+  return !!(d?.open && d.dataset.history === "1")
 }
-function historyRows(q) {
-  $("#historyRows").innerHTML =
-    allMessages
-      .filter((m) => m.Text.toLowerCase().includes(q.toLowerCase()))
-      .reverse()
-      .slice(0, 150)
-      .map(
-        (m) =>
-          `<button class="historyRow" data-act="jump" data-arg="${m.ID}"><small>${m.Role === "user" ? "我" : "Fleet"} · ${date(m.At)}</small><span>${esc(m.Text.slice(0, 220))}</span></button>`,
-      )
-      .join("") || "<p>暂无匹配的消息</p>"
+function historyRoleLabel(role) {
+  return role === "user" ? "我" : role === "event" ? "任务动态" : "Fleet"
+}
+async function historyBox() {
+  syncDraftFromPrompt()
+  historyReqSeq++
+  historyState = { query: "", items: [], nextCursor: "", hasMore: false, loading: false }
+  modal(
+    "查找聊天记录",
+    searchBox("historySearch", "", "搜索整个会话（支持中文与英文）") +
+      '<div id="historyMeta" class="historyMeta"></div>' +
+      '<div id="historyRows"></div>' +
+      '<div id="historyFoot" class="historyFoot"></div>',
+  )
+  $("#dialog").dataset.history = "1"
+  $("#historySearch").focus()
+  await queryHistory("", false)
+}
+function renderHistoryList() {
+  if (!isHistoryDialogOpen()) return
+  const metaEl = $("#historyMeta")
+  const rowsEl = $("#historyRows")
+  const footEl = $("#historyFoot")
+  if (!metaEl || !rowsEl || !footEl) return
+  const count = historyState.items.length
+  if (historyState.loading && !count) {
+    metaEl.textContent = "正在查找…"
+  } else if (!count) {
+    metaEl.textContent = historyState.query ? "未找到匹配消息" : "暂无聊天记录"
+  } else {
+    metaEl.textContent = `已加载 ${count} 条${historyState.query ? "匹配" : "记录"}${historyState.hasMore ? " · 可继续加载更早结果" : " · 已到最早记录"}`
+  }
+  rowsEl.innerHTML = count
+    ? historyState.items
+        .map(
+          (m) =>
+            `<button class="historyRow" data-act="jump" data-arg="${esc(m.ID)}"><small>${historyRoleLabel(m.Role)} · ${date(m.At)}</small><span>${esc(m.Text)}</span></button>`,
+        )
+        .join("")
+    : historyState.loading
+      ? ""
+      : `<p>${historyState.query ? "暂无匹配的消息" : "还没有聊天记录"}</p>`
+  footEl.innerHTML = historyState.hasMore
+    ? btn("historyMore", "arrow-down", historyState.loading ? "加载中…" : "加载更早结果", "soft")
+    : count
+      ? `<small>已显示全部${historyState.query ? "匹配" : ""}结果</small>`
+      : ""
+}
+async function queryHistory(rawQuery, append = false) {
+  if (!isHistoryDialogOpen()) return
+  const q = String(rawQuery ?? "").trim()
+  if (append) {
+    if (historyState.loading || !historyState.hasMore || !historyState.nextCursor) return
+    const reqId = historyReqSeq
+    const cursor = historyState.nextCursor
+    const activeQuery = historyState.query
+    historyState.loading = true
+    renderHistoryList()
+    try {
+      const page = await api("history", { Query: activeQuery, Cursor: cursor, Limit: HISTORY_PAGE_SIZE })
+      if (reqId !== historyReqSeq || !isHistoryDialogOpen()) return
+      const seen = new Set(historyState.items.map((m) => m.ID))
+      const nextItems = Array.isArray(page.items) ? page.items.filter((m) => !seen.has(m.ID)) : []
+      historyState.items = [...historyState.items, ...nextItems]
+      historyState.nextCursor = page.nextCursor || ""
+      historyState.hasMore = !!page.hasMore
+      historyState.loading = false
+      renderHistoryList()
+    } catch (e) {
+      if (reqId !== historyReqSeq || !isHistoryDialogOpen()) return
+      historyState.loading = false
+      renderHistoryList()
+      throw e
+    }
+    return
+  }
+  const reqId = ++historyReqSeq
+  historyState = { query: q, items: [], nextCursor: "", hasMore: false, loading: true }
+  renderHistoryList()
+  try {
+    const page = await api("history", { Query: q, Cursor: "", Limit: HISTORY_PAGE_SIZE })
+    if (reqId !== historyReqSeq || !isHistoryDialogOpen()) return
+    const curInput = String($("#historySearch")?.value ?? "").trim()
+    if (curInput !== q) return
+    historyState = {
+      query: q,
+      items: Array.isArray(page.items) ? page.items : [],
+      nextCursor: page.nextCursor || "",
+      hasMore: !!page.hasMore,
+      loading: false,
+    }
+    renderHistoryList()
+  } catch (e) {
+    if (reqId !== historyReqSeq || !isHistoryDialogOpen()) return
+    historyState.loading = false
+    renderHistoryList()
+    throw e
+  }
 }
 
 function nextStep(node = "local", agent = "", action = "ask", text = "") {

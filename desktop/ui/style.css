@@ -1303,4 +1303,49 @@ summary {
   background: var(--mint);
   color: var(--deep);
 }
+.historyBar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 22px;
+  background: var(--tone);
+  border-bottom: 1px solid var(--line);
+  color: var(--deep);
+  font-size: 13px;
+  flex: none;
+}
+.historyBar span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.smallBtn {
+  padding: 6px 12px;
+  font-size: 12.5px;
+}
+.threadNav {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 8px auto 20px;
+}
+.threadNav.bottom {
+  margin: 16px auto 12px;
+}
+.historyMeta {
+  font-size: 12px;
+  color: var(--dim);
+  margin: 0 2px 10px;
+}
+.historyFoot {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding-top: 12px;
+}
+
 

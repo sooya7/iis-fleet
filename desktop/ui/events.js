@@ -334,14 +334,153 @@ async function action(act, x) {
     }
     case "history":
       return historyBox()
+    case "historyMore":
+      return queryHistory(historyState.query, true)
     case "jump": {
-      state.messages = allMessages.slice(Math.max(0, allMessages.findIndex((t) => t.ID === x) - 40))
-      go("chat")
-      let el = $("#msg-" + x)
-      if (el) {
-        el.scrollIntoView({ block: "center" })
-        el.classList.add("focus")
+      syncDraftFromPrompt()
+      const reqId = ++windowReqSeq
+      const win = await api("messageWindow", {
+        Mode: "around",
+        ID: x,
+        Before: HISTORY_WINDOW_SIDE,
+        After: HISTORY_WINDOW_SIDE,
+      })
+      if (reqId !== windowReqSeq) return
+      if (!win.found) {
+        historyState.items = historyState.items.filter((item) => item.ID !== x)
+        if (isHistoryDialogOpen()) renderHistoryList()
+        toast("该消息已不存在或已被删除")
+        return
       }
+      historyView = {
+        active: !!win.hasNewer,
+        hasOlder: !!win.hasOlder,
+        hasNewer: !!win.hasNewer,
+        focusId: x,
+      }
+      state.messages = Array.isArray(win.messages) ? win.messages : []
+      close()
+      tab = "chat"
+      sidebar()
+      header()
+      $("#view").className = "chatView"
+      renderChat("focus")
+      return
+    }
+    case "olderWindow": {
+      if (!state.messages.length) return
+      syncDraftFromPrompt()
+      const anchorId = state.messages[0].ID
+      const stream = $("#stream")
+      const anchorEl = document.getElementById("msg-" + anchorId)
+      const prevTop =
+        stream && anchorEl ? anchorEl.getBoundingClientRect().top - stream.getBoundingClientRect().top : null
+      const reqId = ++windowReqSeq
+      const win = await api("messageWindow", {
+        Mode: "older",
+        Cursor: anchorId,
+        Limit: HISTORY_WINDOW_STEP,
+      })
+      if (reqId !== windowReqSeq) return
+      const incoming = Array.isArray(win.messages) ? win.messages : []
+      if (!incoming.length) {
+        historyView.hasOlder = false
+        if (tab === "chat") renderChat("preserve")
+        return
+      }
+      const existingIds = new Set(state.messages.map((item) => item.ID))
+      const merged = [...incoming.filter((item) => !existingIds.has(item.ID)), ...state.messages]
+      let trimmedNewer = false
+      if (merged.length > HISTORY_WINDOW_CAP) {
+        merged.length = HISTORY_WINDOW_CAP
+        trimmedNewer = true
+      }
+      state.messages = merged
+      const hasNewer = historyView.hasNewer || trimmedNewer
+      historyView = {
+        active: hasNewer,
+        hasOlder: !!win.hasOlder,
+        hasNewer,
+        focusId: "",
+      }
+      if (tab === "chat") {
+        renderChat("preserve")
+        const nextStream = $("#stream")
+        const nextAnchor = document.getElementById("msg-" + anchorId)
+        if (nextStream && nextAnchor && prevTop !== null) {
+          const newTop = nextAnchor.getBoundingClientRect().top - nextStream.getBoundingClientRect().top
+          nextStream.scrollTop += newTop - prevTop
+        }
+      }
+      return
+    }
+    case "newerWindow": {
+      if (!state.messages.length) return
+      syncDraftFromPrompt()
+      const anchorId = state.messages[state.messages.length - 1].ID
+      const stream = $("#stream")
+      const anchorEl = document.getElementById("msg-" + anchorId)
+      const prevTop =
+        stream && anchorEl ? anchorEl.getBoundingClientRect().top - stream.getBoundingClientRect().top : null
+      const reqId = ++windowReqSeq
+      const win = await api("messageWindow", {
+        Mode: "newer",
+        Cursor: anchorId,
+        Limit: HISTORY_WINDOW_STEP,
+      })
+      if (reqId !== windowReqSeq) return
+      const incoming = Array.isArray(win.messages) ? win.messages : []
+      if (!incoming.length) {
+        historyView.hasNewer = false
+        historyView.active = false
+        if (tab === "chat") renderChat("preserve")
+        return
+      }
+      const existingIds = new Set(state.messages.map((item) => item.ID))
+      let merged = [...state.messages, ...incoming.filter((item) => !existingIds.has(item.ID))]
+      let trimmedOlder = false
+      if (merged.length > HISTORY_WINDOW_CAP) {
+        merged = merged.slice(merged.length - HISTORY_WINDOW_CAP)
+        trimmedOlder = true
+      }
+      state.messages = merged
+      const hasNewer = !!win.hasNewer
+      historyView = {
+        active: hasNewer,
+        hasOlder: historyView.hasOlder || trimmedOlder,
+        hasNewer,
+        focusId: "",
+      }
+      if (tab === "chat") {
+        renderChat("preserve")
+        const nextStream = $("#stream")
+        const nextAnchor = document.getElementById("msg-" + anchorId)
+        if (nextStream && nextAnchor && prevTop !== null) {
+          const newTop = nextAnchor.getBoundingClientRect().top - nextStream.getBoundingClientRect().top
+          nextStream.scrollTop += newTop - prevTop
+        }
+      }
+      return
+    }
+    case "latestChat": {
+      syncDraftFromPrompt()
+      const reqId = ++windowReqSeq
+      const win = await api("messageWindow", { Mode: "latest", Limit: HISTORY_WINDOW_CAP })
+      if (reqId !== windowReqSeq) return
+      state.messages = Array.isArray(win.messages) ? win.messages : []
+      historyView = {
+        active: false,
+        hasOlder: !!win.hasOlder,
+        hasNewer: false,
+        focusId: "",
+      }
+      close()
+      tab = "chat"
+      sidebar()
+      header()
+      $("#view").className = "chatView"
+      renderChat("bottom")
+      $("#prompt")?.focus()
       return
     }
     case "choose":
@@ -375,8 +514,16 @@ async function action(act, x) {
         "删除这条消息？",
         "<p>将从主对话和历史检索中移除。已单独保存的记忆会保留。</p>",
         async () => {
+          syncDraftFromPrompt()
           await api("deleteMessage", { ID: x })
-          await updated()
+          if (historyView.active) {
+            state.messages = state.messages.filter((item) => item.ID !== x)
+            if (historyView.focusId === x) historyView.focusId = ""
+            await load(false)
+            if (tab === "chat") renderChat("preserve")
+          } else {
+            await updated()
+          }
         },
         "删除",
         true,
@@ -618,7 +765,7 @@ document.addEventListener("input", (e) => {
     taskSearch = value
     $("#runRows").innerHTML = runRows()
   }
-  if (id === "historySearch") historyRows(value)
+  if (id === "historySearch") queryHistory(value, false).catch(issue)
   if (id === "modelFilter") modelChoices(value)
   if (tab === "settings" && e.target.closest("#apiSection") && (e.target.name === "Base" || e.target.name === "Key"))
     invalidateModelFetch()
@@ -665,6 +812,11 @@ document.addEventListener("keydown", (e) => {
     dispatchPicker("")
     return
   }
+  if (e.target.id === "historySearch" && e.key === "Enter") {
+    e.preventDefault()
+    queryHistory(e.target.value, false).catch(issue)
+    return
+  }
   if (e.target.id === "prompt" && e.key === "Enter" && !e.shiftKey) {
     e.preventDefault()
     send(draft).catch(issue)
@@ -689,12 +841,12 @@ async function tick() {
     if ((live() < before || !live()) && !busy) {
       await load()
       sidebar()
-      if (tab === "chat") {
+      if (tab === "chat" && !historyView.active) {
         if (!draft) renderChat()
         else {
           const thread = $("#stream .thread")
           if (thread) {
-            thread.innerHTML = `${state.messages.length === 120 ? btn("history", "history", "更早的消息", "soft earlier") : ""}${state.messages.length ? state.messages.map(message).join("") : welcome()}<div id="typing"></div>`
+            thread.innerHTML = threadMarkup()
             scrollChat()
           }
         }
