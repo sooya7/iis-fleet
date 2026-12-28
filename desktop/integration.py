@@ -939,6 +939,7 @@ sys.exit(1)
             finally:
                 p2.close()
             go('hosts');relink_row.locator('[data-act="dropProject"]').click();click('confirm')
+            expect(relink_row).to_have_count(0)
             (orig_dir/'old-marker.txt').unlink();orig_dir.rmdir()
             (moved_dir/'new-marker.txt').unlink();moved_dir.rmdir()
             stale_b_dir.rmdir();fresh_c_dir.rmdir()
@@ -1095,6 +1096,7 @@ sys.exit(1)
             go('hosts')
             p.locator('.projectList .agentRow[data-project="draft-proj"] [data-act="dropProject"]').click()
             click('confirm')
+            expect(p.locator('.projectList .agentRow[data-project="draft-proj"]')).to_have_count(0)
             draft_proj_dir.rmdir()
             # Safe Retry From Failed Step (Phase 1: local read-only multi-step workflow)
             retry_proj_dir=Path(tempfile.mkdtemp(prefix='fleet-retry-ro-'))
@@ -1229,7 +1231,13 @@ sys.exit(1)
                     go(tab)
                     assert p.locator('#view').evaluate('v=>v.scrollWidth<=v.clientWidth+1'),(w,tab)
             assert not errors,errors
-            print('PASS · 2 boots, decoupled API/SSH settings + failures + refresh + restart + disconnect, memory + draft persistence, local commands, streaming, recall, history, output filtering, templates, two-step workflow, results, export, theme, 3 sizes, project scopes, agent shortcut, loop stop, diagnostics')
+            stop()
+            # 1200-message synthetic desktop history search, pagination, bounded context window,
+            # out-of-order response guard, deleted target handling, draft preservation, and restart.
+            calls_before_history_scale=len(calls)
+            run_history_scale_checks(browser, bin_dir, os.environ.get('FLEET_DEV','/tmp/fleet-dev'), os.environ.get('FLEET_HISTORY_SCREENSHOT_DIR',''))
+            assert len(calls)==calls_before_history_scale,'local history search/pagination must never call external model'
+            print('PASS · 2 boots, decoupled API/SSH settings + failures + refresh + restart + disconnect, memory + draft persistence, local commands, streaming, recall, history, 1200-msg bounded history pagination/windowing, output filtering, templates, two-step workflow, results, export, theme, 3 sizes, project scopes, agent shortcut, loop stop, diagnostics')
         except Exception:
             if p is not None and not p.is_closed():
                 print(errors,p.locator('body').inner_text()[-800:])
@@ -1237,5 +1245,345 @@ sys.exit(1)
             raise
         finally:
             stop();browser.close();server.shutdown()
+
+
+def run_history_scale_checks(browser, bin_dir, fleet_dev, screenshot_dir=''):
+    with tempfile.TemporaryDirectory() as htmp:
+        seed_env=dict(os.environ,FLEET_SEED_DIR=htmp)
+        subprocess.run(['go','test','-buildvcs=false','-run','^TestHelperSeedHistory$','.'],cwd=str(Path(__file__).resolve().parent),env=seed_env,check=True)
+        env=dict(os.environ,FLEET_TEST_DIR=htmp,PATH=str(bin_dir)+':'+os.environ['PATH'])
+        p=None
+        proc=None
+        errors=[]
+        history_api_sizes=[]
+        window_api_sizes=[]
+
+        def attach_listeners(page):
+            def on_response(resp):
+                try:
+                    if resp.url.endswith('/api/history') and resp.status==200:
+                        data=resp.json()
+                        history_api_sizes.append(len(data.get('items') or []))
+                    elif resp.url.endswith('/api/messageWindow') and resp.status==200:
+                        data=resp.json()
+                        window_api_sizes.append(len(data.get('messages') or []))
+                except Exception:
+                    pass
+            page.on('response',on_response)
+
+        def boot_h():
+            nonlocal p,proc
+            proc=subprocess.Popen([fleet_dev],env=env,stdout=subprocess.PIPE,text=True)
+            url=proc.stdout.readline().strip()
+            p=browser.new_page(viewport={'width':1320,'height':820})
+            p.set_default_timeout(5000)
+            p.on('pageerror',lambda e:errors.append(str(e)))
+            attach_listeners(p)
+            p.goto(url)
+            p.locator('#prompt').wait_for()
+
+        def stop_h():
+            nonlocal p,proc
+            if p is not None and not p.is_closed():
+                p.close()
+            p=None
+            if proc is not None and proc.poll() is None:
+                proc.terminate();proc.wait(5)
+            proc=None
+
+        try:
+            boot_h()
+            # 1. Initial latest view is bounded to 120 DOM messages and exposes older navigation.
+            assert p.locator('#stream .msg, #stream .event').count()==120, p.locator('#stream .msg, #stream .event').count()
+            expect(p.locator('#stream [data-act="olderWindow"]')).to_be_visible()
+            expect(p.locator('#msg-0000000000001200')).to_be_visible()
+            assert p.locator('#msg-0000000000000005').count()==0
+
+            # Type an unsent draft that must survive search, jump, segment stepping, deleted target, and return-to-latest.
+            draft_text='未发送的草稿：稍后继续讨论'
+            p.locator('#prompt').fill(draft_text)
+            p.wait_for_timeout(300)
+
+            # 2. Ctrl+K opens bounded paginated search (page size 40, never all 1200).
+            p.keyboard.press('Control+k')
+            expect(p.locator('#dialog')).to_be_visible()
+            expect(p.locator('#historyRows .historyRow')).to_have_count(40)
+            assert history_api_sizes and max(history_api_sizes)<=40, history_api_sizes
+
+            # Load 2 more pages -> 120 items total, strictly descending with zero duplicates or gaps.
+            p.locator('#dialog [data-act="historyMore"]').click()
+            expect(p.locator('#historyRows .historyRow')).to_have_count(80)
+            p.locator('#dialog [data-act="historyMore"]').click()
+            expect(p.locator('#historyRows .historyRow')).to_have_count(120)
+            ids=p.locator('#historyRows .historyRow').evaluate_all('els => els.map(e => e.dataset.arg)')
+            expected_ids=[f'{n:016d}' for n in range(1200,1080,-1)]
+            assert ids==expected_ids, (ids[:5],ids[-5:])
+            assert max(history_api_sizes)<=40, history_api_sizes
+
+            # 3. Chinese multi-char search, English case-insensitive search, and repeated search.
+            p.locator('#historySearch').fill('星舰巡检报告')
+            expect(p.locator('#historyRows .historyRow')).to_have_count(40)
+            while p.locator('#dialog [data-act="historyMore"]').count()>0:
+                p.locator('#dialog [data-act="historyMore"]').click()
+                p.wait_for_timeout(120)
+            cn_ids=p.locator('#historyRows .historyRow').evaluate_all('els => els.map(e => e.dataset.arg)')
+            assert len(cn_ids)==len(set(cn_ids)), 'duplicate ids in Chinese search pagination'
+            assert '0000000000000005' in cn_ids and '0000000000000600' in cn_ids, cn_ids[-5:]
+
+            p.locator('#historySearch').fill('alpha')
+            expect(p.locator('#historyRows')).to_contain_text('ALPHA-LATEST-TAIL')
+            p.locator('#historySearch').fill('星舰巡检报告')
+            expect(p.locator('#historyRows .historyRow')).to_have_count(40)
+
+            # 4. Out-of-order response guard: delayed query A completes after fast query B -> B remains displayed.
+            p.evaluate("""() => {
+                window.__origFetch = window.fetch.bind(window)
+                window.__slowHistoryReady = false
+                window.__releaseSlowHistory = null
+                window.fetch = async (url, opts) => {
+                    if (url === '/api/history' && opts && opts.body) {
+                        const body = JSON.parse(opts.body)
+                        if (body.Query === 'ALPHA-LATEST-TAIL') {
+                            const resp = await window.__origFetch(url, opts)
+                            await new Promise((resolve) => {
+                                window.__slowHistoryReady = true
+                                window.__releaseSlowHistory = resolve
+                            })
+                            return resp
+                        }
+                    }
+                    return window.__origFetch(url, opts)
+                }
+            }""")
+            p.locator('#historySearch').fill('ALPHA-LATEST-TAIL')
+            p.wait_for_function('() => window.__slowHistoryReady === true', timeout=3000)
+            p.locator('#historySearch').fill('Alpha-Early-Needle')
+            expect(p.locator('#historyRows .historyRow')).to_have_count(1)
+            expect(p.locator('#historyRows')).to_contain_text('第0005条早期记录')
+            p.evaluate("""() => {
+                if (window.__releaseSlowHistory) window.__releaseSlowHistory()
+                window.fetch = window.__origFetch
+            }""")
+            p.wait_for_timeout(250)
+            expect(p.locator('#historyRows .historyRow')).to_have_count(1)
+            expect(p.locator('#historyRows')).to_contain_text('第0005条早期记录')
+            assert 'ALPHA-LATEST-TAIL' not in p.locator('#historyRows').inner_text()
+
+            if screenshot_dir:
+                Path(screenshot_dir).mkdir(parents=True,exist_ok=True)
+                p.locator('#historySearch').fill('星舰巡检报告')
+                expect(p.locator('#historyRows .historyRow')).to_have_count(40)
+                p.screenshot(path=str(Path(screenshot_dir)/'history-search-paginated.png'))
+
+            # 5. Deleted target just before click: no wrong jump, stale row removed, draft preserved.
+            p.locator('#historySearch').fill('middle-beta-check')
+            expect(p.locator('#historyRows .historyRow[data-arg="0000000000000600"]')).to_have_count(1)
+            p.evaluate("""async () => {
+                await fetch('/api/deleteMessage', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json', 'X-Fleet': sessionStorage.fleet},
+                    body: JSON.stringify({ID: '0000000000000600'})
+                })
+            }""")
+            p.locator('#historyRows .historyRow[data-arg="0000000000000600"]').click()
+            expect(p.locator('#dialog .alertNote')).to_contain_text('已不存在或已被删除')
+            expect(p.locator('#historyRows .historyRow[data-arg="0000000000000600"]')).to_have_count(0)
+            expect(p.locator('#prompt')).to_have_value(draft_text)
+
+            # 5b. Real-browser delayed /api/messageWindow (around / newer / older) regressions:
+            # Never fake the response; hold the real backend HTTP 200 response and wait deterministically
+            # for api() to consume resp.json() + two animation frames (no fixed sleep masking).
+            def install_window_gate(mode, target_id=None):
+                p.evaluate("""([mode, targetId]) => {
+                    window.__origWindowFetch = window.fetch.bind(window)
+                    window.__slowWindowReady = false
+                    window.__slowWindowConsumed = false
+                    window.__releaseSlowWindow = null
+                    window.fetch = async (url, opts) => {
+                        if (url === '/api/messageWindow' && opts && opts.body) {
+                            const body = JSON.parse(opts.body)
+                            const modeOk = body.Mode === mode
+                            const targetOk = !targetId || body.ID === targetId
+                            if (modeOk && targetOk) {
+                                const resp = await window.__origWindowFetch(url, opts)
+                                await new Promise((resolve) => {
+                                    window.__slowWindowReady = true
+                                    window.__releaseSlowWindow = resolve
+                                })
+                                const origJson = resp.json.bind(resp)
+                                resp.json = async () => {
+                                    try {
+                                        return await origJson()
+                                    } finally {
+                                        window.__slowWindowConsumed = true
+                                    }
+                                }
+                                return resp
+                            }
+                        }
+                        return window.__origWindowFetch(url, opts)
+                    }
+                }""", [mode, target_id])
+
+            def release_window_gate():
+                p.evaluate("""() => {
+                    if (window.__releaseSlowWindow) window.__releaseSlowWindow()
+                    if (window.__origWindowFetch) window.fetch = window.__origWindowFetch
+                }""")
+                p.wait_for_function('() => window.__slowWindowConsumed === true', timeout=3000)
+                p.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+
+            # 5b-i. Click old item -> close history dialog -> switch to Settings -> release real around response:
+            # Must NOT yank user from settings (.scroll) to chatView or mutate chat window.
+            p.locator('#historySearch').fill('Alpha-Early-Needle')
+            expect(p.locator('#historyRows .historyRow[data-arg="0000000000000005"]')).to_have_count(1)
+            install_window_gate('around', '0000000000000005')
+            p.locator('#historyRows .historyRow[data-arg="0000000000000005"]').click()
+            p.wait_for_function('() => window.__slowWindowReady === true', timeout=3000)
+            p.locator('#dialog [data-act="close"]').click()
+            expect(p.locator('#dialog')).not_to_be_visible()
+            p.locator('#side .nav[data-arg="settings"]').click()
+            expect(p.locator('#view')).to_have_class('scroll')
+            expect(p.locator('#config')).to_be_visible()
+            release_window_gate()
+            expect(p.locator('#view')).to_have_class('scroll')
+            expect(p.locator('#config')).to_be_visible()
+            p.locator('#side .nav[data-arg="chat"]').click()
+            expect(p.locator('#view')).to_have_class('chatView')
+            expect(p.locator('.historyBar')).to_have_count(0)
+            expect(p.locator('#msg-0000000000001200')).to_be_visible()
+            expect(p.locator('#prompt')).to_have_value(draft_text)
+
+            # 5b-ii. New search inside history dialog invalidates in-flight jump:
+            p.keyboard.press('Control+k')
+            expect(p.locator('#dialog')).to_be_visible()
+            p.locator('#historySearch').fill('ALPHA-LATEST-TAIL')
+            expect(p.locator('#historyRows .historyRow[data-arg="0000000000001200"]')).to_have_count(1)
+            install_window_gate('around', '0000000000001200')
+            p.locator('#historyRows .historyRow[data-arg="0000000000001200"]').click()
+            p.wait_for_function('() => window.__slowWindowReady === true', timeout=3000)
+            p.locator('#historySearch').fill('Alpha-Early-Needle')
+            expect(p.locator('#historyRows .historyRow[data-arg="0000000000000005"]')).to_have_count(1)
+            release_window_gate()
+            expect(p.locator('#dialog')).to_be_visible()
+            expect(p.locator('#historyRows .historyRow')).to_have_count(1)
+            expect(p.locator('#historyRows .historyRow[data-arg="0000000000000005"]')).to_have_count(1)
+
+            # 6. Click early match #5 -> bounded API (35) + bounded DOM (35, never 1200) + focus + draft preserved.
+            win_before=len(window_api_sizes)
+            p.locator('#historyRows .historyRow[data-arg="0000000000000005"]').click()
+            expect(p.locator('#dialog')).not_to_be_visible()
+            expect(p.locator('.historyBar')).to_be_visible()
+            expect(p.locator('#msg-0000000000000005')).to_have_class(__import__('re').compile(r'\bfocus\b'))
+            assert len(window_api_sizes)>win_before and window_api_sizes[-1]==35, window_api_sizes
+            dom_count=p.locator('#stream .msg, #stream .event').count()
+            assert dom_count==35, f'expected bounded 35 DOM nodes around #5, got {dom_count}'
+            assert p.locator('#msg-0000000000000001').count()==1
+            assert p.locator('#msg-0000000000000035').count()==1
+            assert p.locator('#msg-0000000000001200').count()==0
+            expect(p.locator('#prompt')).to_have_value(draft_text)
+            if screenshot_dir:
+                p.screenshot(path=str(Path(screenshot_dir)/'history-early-context.png'))
+
+            # 6b. Cancelling a slow jump via Escape while already in a historical window preserves that existing window.
+            p.keyboard.press('Control+k')
+            expect(p.locator('#dialog')).to_be_visible()
+            p.locator('#historySearch').fill('ALPHA-LATEST-TAIL')
+            expect(p.locator('#historyRows .historyRow[data-arg="0000000000001200"]')).to_have_count(1)
+            install_window_gate('around', '0000000000001200')
+            p.locator('#historyRows .historyRow[data-arg="0000000000001200"]').click()
+            p.wait_for_function('() => window.__slowWindowReady === true', timeout=3000)
+            p.keyboard.press('Escape')
+            expect(p.locator('#dialog')).not_to_be_visible()
+            release_window_gate()
+            expect(p.locator('.historyBar')).to_be_visible()
+            assert p.locator('#stream .msg, #stream .event').count()==35
+            assert p.locator('#msg-0000000000000005').count()==1
+            assert p.locator('#msg-0000000000001200').count()==0
+            expect(p.locator('#prompt')).to_have_value(draft_text)
+
+            # 6c. Delayed newerWindow + switching to Settings must neither hijack Settings nor mutate the historical window.
+            install_window_gate('newer')
+            p.locator('#stream [data-act="newerWindow"]').click()
+            p.wait_for_function('() => window.__slowWindowReady === true', timeout=3000)
+            p.locator('#side .nav[data-arg="settings"]').click()
+            expect(p.locator('#view')).to_have_class('scroll')
+            expect(p.locator('#config')).to_be_visible()
+            release_window_gate()
+            expect(p.locator('#view')).to_have_class('scroll')
+            expect(p.locator('#config')).to_be_visible()
+            p.locator('#side .nav[data-arg="chat"]').click()
+            expect(p.locator('#view')).to_have_class('chatView')
+            expect(p.locator('.historyBar')).to_be_visible()
+            assert p.locator('#stream .msg, #stream .event').count()==35
+            assert p.locator('#msg-0000000000000005').count()==1
+            assert p.locator('#msg-0000000000000075').count()==0
+            expect(p.locator('#prompt')).to_have_value(draft_text)
+
+            # 7. Step newer and older segments while keeping DOM strictly bounded <= 120 and draft intact.
+            p.locator('#stream [data-act="newerWindow"]').click()
+            expect(p.locator('#msg-0000000000000075')).to_have_count(1)
+            assert p.locator('#stream .msg, #stream .event').count()==75
+            expect(p.locator('#prompt')).to_have_value(draft_text)
+
+            p.locator('#stream [data-act="newerWindow"]').click()
+            expect(p.locator('#msg-0000000000000115')).to_have_count(1)
+            assert p.locator('#stream .msg, #stream .event').count()==115
+            p.locator('#stream [data-act="newerWindow"]').click()
+            expect(p.locator('#msg-0000000000000155')).to_have_count(1)
+            assert p.locator('#stream .msg, #stream .event').count()<=120
+            expect(p.locator('#stream [data-act="olderWindow"]')).to_be_visible()
+            p.locator('#stream [data-act="olderWindow"]').click()
+            p.wait_for_timeout(150)
+            assert p.locator('#stream .msg, #stream .event').count()<=120
+            expect(p.locator('#prompt')).to_have_value(draft_text)
+
+            # 8. Delayed olderWindow invalidated by returning to latest -> historyBar clears, latest 120 restored,
+            # late older response must NOT re-enter history view or pollute latest 120, draft preserved, can continue chatting.
+            p.locator('#stream [data-act="newerWindow"]').click()
+            expect(p.locator('#stream [data-act="olderWindow"]')).to_be_visible()
+            install_window_gate('older')
+            p.locator('#stream [data-act="olderWindow"]').click()
+            p.wait_for_function('() => window.__slowWindowReady === true', timeout=3000)
+            p.locator('.historyBar [data-act="latestChat"]').click()
+            expect(p.locator('.historyBar')).to_have_count(0)
+            expect(p.locator('#msg-0000000000001200')).to_be_visible()
+            release_window_gate()
+            expect(p.locator('.historyBar')).to_have_count(0)
+            expect(p.locator('#msg-0000000000001200')).to_be_visible()
+            assert p.locator('#stream .msg, #stream .event').count()==120
+            expect(p.locator('#prompt')).to_have_value(draft_text)
+            if screenshot_dir:
+                p.screenshot(path=str(Path(screenshot_dir)/'history-returned-latest.png'))
+
+            # Continue chatting after returning to latest (local command does not call external model).
+            p.locator('#prompt').fill('/状态')
+            p.locator('#prompt').press('Enter')
+            expect(p.locator('[data-act=send]')).to_be_visible(timeout=5000)
+            expect(p.locator('#stream')).to_contain_text('本机')
+
+            # 9. Restart persistence: draft + bounded latest 120 + early search still works.
+            p.locator('#prompt').fill('重启验证草稿-1200')
+            p.wait_for_timeout(350)
+            stop_h();boot_h()
+            expect(p.locator('#prompt')).to_have_value('重启验证草稿-1200')
+            assert p.locator('#stream .msg, #stream .event').count()==120
+            p.keyboard.press('Control+k')
+            p.locator('#historySearch').fill('Alpha-Early-Needle')
+            expect(p.locator('#historyRows .historyRow[data-arg="0000000000000005"]')).to_have_count(1)
+            p.locator('#historyRows .historyRow[data-arg="0000000000000005"]').click()
+            expect(p.locator('#msg-0000000000000005')).to_be_visible()
+            assert p.locator('#stream .msg, #stream .event').count()==35
+            expect(p.locator('#prompt')).to_have_value('重启验证草稿-1200')
+            assert max(history_api_sizes)<=40, history_api_sizes
+            assert max(window_api_sizes)<=120, window_api_sizes
+            assert not errors, errors
+        except Exception:
+            if p is not None and not p.is_closed():
+                print('history scale failure:',errors,p.locator('body').inner_text()[-800:])
+                p.screenshot(path=os.environ.get('FLEET_FAILURE_SCREENSHOT','/tmp/failure-history.png'))
+            raise
+        finally:
+            stop_h()
 if __name__=='__main__':run()
 

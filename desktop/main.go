@@ -28,15 +28,15 @@ func fail(w http.ResponseWriter, e error) {
 }
 
 type input struct {
-	Rounds, Minutes                int
-	Carry                          bool
-	ID, Text, Key, Op, Alias, Base string
-	Project                        Project
-	Expected                       *RelinkExpect
-	Config                         Settings
-	Remove                         bool
-	Memory                         Entry
-	Run                            Run
+	Rounds, Minutes, Limit, Before, After             int
+	Carry                                             bool
+	ID, Text, Key, Op, Alias, Base, Query, Cursor, Mode string
+	Project                                           Project
+	Expected                                          *RelinkExpect
+	Config                                            Settings
+	Remove                                            bool
+	Memory                                            Entry
+	Run                                               Run
 }
 
 func (a *App) state() M {
@@ -51,11 +51,8 @@ func (a *App) state() M {
 	nodes["local"] = a.localInfo()
 	runs := entries[Run](a, "runs")
 	sort.Slice(runs, func(i, j int) bool { return runs[i].At > runs[j].At })
-	rows := entries[Entry](a, "messages")
-	if len(rows) > 120 {
-		rows = rows[len(rows)-120:]
-	}
-	return M{"loops": entries[Loop](a, "loops"), "projects": entries[Project](a, "projects"), "config": a.settings(), "messages": rows, "memory": entries[Entry](a, "memory"), "runs": runs, "progress": a.progressSnapshot(), "templates": entries[Run](a, "templates"), "draft": draft, "nodes": nodes, "synced": synced, "remote": remote, "aliases": aliases(), "dir": a.dir}
+	rows, hasOlder := a.latestMessages(defaultLatestLimit)
+	return M{"loops": entries[Loop](a, "loops"), "projects": entries[Project](a, "projects"), "config": a.settings(), "messages": rows, "hasOlderMessages": hasOlder, "memory": entries[Entry](a, "memory"), "runs": runs, "progress": a.progressSnapshot(), "templates": entries[Run](a, "templates"), "draft": draft, "nodes": nodes, "synced": synced, "remote": remote, "aliases": aliases(), "dir": a.dir}
 }
 func (a *App) api(ctx context.Context, op string, q input) (any, error) {
 	switch op {
@@ -75,7 +72,9 @@ func (a *App) api(ctx context.Context, op string, q input) (any, error) {
 	case "state":
 		return a.state(), nil
 	case "history":
-		return entries[Entry](a, "messages"), nil
+		return a.searchHistory(q.Query, q.Cursor, q.Limit), nil
+	case "messageWindow":
+		return a.messageWindow(q.Mode, q.ID, q.Cursor, q.Before, q.After, q.Limit)
 	case "draft":
 		if len(q.Text) > 128000 {
 			return nil, errors.New("草稿太长")

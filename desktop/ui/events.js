@@ -17,8 +17,10 @@ async function sync() {
     header()
   }
 }
-async function updated() {
-  close()
+async function updated(expectedModalSeq = null) {
+  if (expectedModalSeq === null || (expectedModalSeq > 0 && expectedModalSeq === modalSeq)) {
+    close()
+  }
   await load()
   if (tab !== "settings") render()
 }
@@ -334,20 +336,188 @@ async function action(act, x) {
     }
     case "history":
       return historyBox()
+    case "historyMore":
+      return queryHistory(historyState.query, true)
     case "jump": {
-      state.messages = allMessages.slice(Math.max(0, allMessages.findIndex((t) => t.ID === x) - 40))
-      go("chat")
-      let el = $("#msg-" + x)
-      if (el) {
-        el.scrollIntoView({ block: "center" })
-        el.classList.add("focus")
+      if (!isHistoryDialogOpen()) return
+      syncDraftFromPrompt()
+      const reqId = ++windowReqSeq
+      const dialogSeq = modalSeq
+      const searchSeq = historyReqSeq
+      const isJumpValid = () =>
+        reqId === windowReqSeq && isHistoryDialogOpen() && modalSeq === dialogSeq && historyReqSeq === searchSeq
+      let win
+      try {
+        win = await api("messageWindow", {
+          Mode: "around",
+          ID: x,
+          Before: HISTORY_WINDOW_SIDE,
+          After: HISTORY_WINDOW_SIDE,
+        })
+      } catch (e) {
+        if (!isJumpValid()) return
+        throw e
       }
+      if (!isJumpValid()) return
+      if (!win.found) {
+        historyState.items = historyState.items.filter((item) => item.ID !== x)
+        if (isHistoryDialogOpen()) renderHistoryList()
+        toast("该消息已不存在或已被删除")
+        return
+      }
+      historyView = {
+        active: !!win.hasNewer,
+        hasOlder: !!win.hasOlder,
+        hasNewer: !!win.hasNewer,
+        focusId: x,
+      }
+      state.messages = Array.isArray(win.messages) ? win.messages : []
+      close()
+      tab = "chat"
+      sidebar()
+      header()
+      $("#view").className = "chatView"
+      renderChat("focus")
+      return
+    }
+    case "olderWindow": {
+      if (!state.messages.length || tab !== "chat") return
+      syncDraftFromPrompt()
+      const anchorId = state.messages[0].ID
+      const stream = $("#stream")
+      const anchorEl = document.getElementById("msg-" + anchorId)
+      const prevTop =
+        stream && anchorEl ? anchorEl.getBoundingClientRect().top - stream.getBoundingClientRect().top : null
+      const reqId = ++windowReqSeq
+      const isChatNavValid = () => reqId === windowReqSeq && tab === "chat"
+      let win
+      try {
+        win = await api("messageWindow", {
+          Mode: "older",
+          Cursor: anchorId,
+          Limit: HISTORY_WINDOW_STEP,
+        })
+      } catch (e) {
+        if (!isChatNavValid()) return
+        throw e
+      }
+      if (!isChatNavValid()) return
+      const incoming = Array.isArray(win.messages) ? win.messages : []
+      if (!incoming.length) {
+        historyView.hasOlder = false
+        renderChat("preserve")
+        return
+      }
+      const existingIds = new Set(state.messages.map((item) => item.ID))
+      const merged = [...incoming.filter((item) => !existingIds.has(item.ID)), ...state.messages]
+      let trimmedNewer = false
+      if (merged.length > HISTORY_WINDOW_CAP) {
+        merged.length = HISTORY_WINDOW_CAP
+        trimmedNewer = true
+      }
+      state.messages = merged
+      const hasNewer = historyView.hasNewer || trimmedNewer
+      historyView = {
+        active: hasNewer,
+        hasOlder: !!win.hasOlder,
+        hasNewer,
+        focusId: "",
+      }
+      renderChat("preserve")
+      const nextStream = $("#stream")
+      const nextAnchor = document.getElementById("msg-" + anchorId)
+      if (nextStream && nextAnchor && prevTop !== null) {
+        const newTop = nextAnchor.getBoundingClientRect().top - nextStream.getBoundingClientRect().top
+        nextStream.scrollTop += newTop - prevTop
+      }
+      return
+    }
+    case "newerWindow": {
+      if (!state.messages.length || tab !== "chat") return
+      syncDraftFromPrompt()
+      const anchorId = state.messages[state.messages.length - 1].ID
+      const stream = $("#stream")
+      const anchorEl = document.getElementById("msg-" + anchorId)
+      const prevTop =
+        stream && anchorEl ? anchorEl.getBoundingClientRect().top - stream.getBoundingClientRect().top : null
+      const reqId = ++windowReqSeq
+      const isChatNavValid = () => reqId === windowReqSeq && tab === "chat"
+      let win
+      try {
+        win = await api("messageWindow", {
+          Mode: "newer",
+          Cursor: anchorId,
+          Limit: HISTORY_WINDOW_STEP,
+        })
+      } catch (e) {
+        if (!isChatNavValid()) return
+        throw e
+      }
+      if (!isChatNavValid()) return
+      const incoming = Array.isArray(win.messages) ? win.messages : []
+      if (!incoming.length) {
+        historyView.hasNewer = false
+        historyView.active = false
+        renderChat("preserve")
+        return
+      }
+      const existingIds = new Set(state.messages.map((item) => item.ID))
+      let merged = [...state.messages, ...incoming.filter((item) => !existingIds.has(item.ID))]
+      let trimmedOlder = false
+      if (merged.length > HISTORY_WINDOW_CAP) {
+        merged = merged.slice(merged.length - HISTORY_WINDOW_CAP)
+        trimmedOlder = true
+      }
+      state.messages = merged
+      const hasNewer = !!win.hasNewer
+      historyView = {
+        active: hasNewer,
+        hasOlder: historyView.hasOlder || trimmedOlder,
+        hasNewer,
+        focusId: "",
+      }
+      renderChat("preserve")
+      const nextStream = $("#stream")
+      const nextAnchor = document.getElementById("msg-" + anchorId)
+      if (nextStream && nextAnchor && prevTop !== null) {
+        const newTop = nextAnchor.getBoundingClientRect().top - nextStream.getBoundingClientRect().top
+        nextStream.scrollTop += newTop - prevTop
+      }
+      return
+    }
+    case "latestChat": {
+      if (tab !== "chat") return
+      syncDraftFromPrompt()
+      const reqId = ++windowReqSeq
+      const isChatNavValid = () => reqId === windowReqSeq && tab === "chat"
+      let win
+      try {
+        win = await api("messageWindow", { Mode: "latest", Limit: HISTORY_WINDOW_CAP })
+      } catch (e) {
+        if (!isChatNavValid()) return
+        throw e
+      }
+      if (!isChatNavValid()) return
+      state.messages = Array.isArray(win.messages) ? win.messages : []
+      historyView = {
+        active: false,
+        hasOlder: !!win.hasOlder,
+        hasNewer: false,
+        focusId: "",
+      }
+      if (isHistoryDialogOpen()) close()
+      sidebar()
+      header()
+      $("#view").className = "chatView"
+      renderChat("bottom")
+      $("#prompt")?.focus()
       return
     }
     case "choose":
       return choose()
     case "localChat":
-    case "guide":
+    case "guide": {
+      const seq = modalSeq
       await api("configure", {
         Config: {
           ...state.config,
@@ -355,7 +525,8 @@ async function action(act, x) {
           LocalAgent: x || state.config.LocalAgent,
         },
       })
-      return updated()
+      return updated(seq)
+    }
     case "quick":
       if (x === "记住：") return putDraft(x)
       return send(x)
@@ -375,8 +546,17 @@ async function action(act, x) {
         "删除这条消息？",
         "<p>将从主对话和历史检索中移除。已单独保存的记忆会保留。</p>",
         async () => {
+          syncDraftFromPrompt()
+          windowReqSeq++
           await api("deleteMessage", { ID: x })
-          await updated()
+          if (historyView.active) {
+            state.messages = state.messages.filter((item) => item.ID !== x)
+            if (historyView.focusId === x) historyView.focusId = ""
+            await load(false)
+            if (tab === "chat") renderChat("preserve")
+          } else {
+            await updated(0)
+          }
         },
         "删除",
         true,
@@ -436,26 +616,28 @@ async function action(act, x) {
       return editMemo()
     case "memEdit":
       return editMemo(memo)
-    case "saveMemo":
+    case "saveMemo": {
+      const seq = modalSeq
       await api("remember", {
         Memory: { ID: editing, Text: $("#memoryText").value, Pinned: $("#dialog [name=Pinned]").checked },
       })
-      await updated()
+      await updated(seq)
       return toast("已保存记忆")
+    }
     case "forget":
       return confirmIt(
         "删除这条记忆？",
         "<p>删除后不再作为记忆带入对话。原始聊天仍可单独删除。</p>",
         async () => {
           await api("forget", { ID: x })
-          await updated()
+          await updated(0)
         },
         "删除",
         true,
       )
     case "togglePin":
       await api("remember", { Memory: { ...memo, Pinned: !memo.Pinned } })
-      return updated()
+      return updated(0)
     case "toTask":
       return dispatchPicker(draft)
     case "pickAgent":
@@ -504,7 +686,7 @@ async function action(act, x) {
         async () => {
           await api("stoploop", { ID: x })
           toast("已请求停止后续轮次")
-          setTimeout(() => updated().catch(issue), 350)
+          setTimeout(() => updated(0).catch(issue), 350)
         },
         "停止后续轮次",
         true,
@@ -578,7 +760,7 @@ async function action(act, x) {
         "<p>已完成的改动和远端记录会保留。恢复监控时，尚未派发的后续任务可以继续执行。</p>",
         async () => {
           await api("control", { ID: x, Op: act === "deleteRun" ? "delete" : act })
-          await updated()
+          await updated(0)
           toast("请求已提交")
         },
         "确认",
@@ -604,6 +786,13 @@ document.addEventListener("click", (e) => {
     })
 })
 document.addEventListener("submit", (e) => e.preventDefault())
+$("#dialog").addEventListener("close", () => {
+  const d = $("#dialog")
+  if (d.dataset.history === "1") {
+    invalidateHistoryNav()
+    delete d.dataset.history
+  }
+})
 document.addEventListener("input", (e) => {
   const { id, value } = e.target
   if (id === "prompt") {
@@ -620,7 +809,7 @@ document.addEventListener("input", (e) => {
     taskSearch = value
     $("#runRows").innerHTML = runRows()
   }
-  if (id === "historySearch") historyRows(value)
+  if (id === "historySearch") queryHistory(value, false).catch(issue)
   if (id === "modelFilter") modelChoices(value)
   if (tab === "settings" && e.target.closest("#apiSection") && (e.target.name === "Base" || e.target.name === "Key"))
     invalidateModelFetch()
@@ -667,6 +856,11 @@ document.addEventListener("keydown", (e) => {
     dispatchPicker("")
     return
   }
+  if (e.target.id === "historySearch" && e.key === "Enter") {
+    e.preventDefault()
+    queryHistory(e.target.value, false).catch(issue)
+    return
+  }
   if (e.target.id === "prompt" && e.key === "Enter" && !e.shiftKey) {
     e.preventDefault()
     send(draft).catch(issue)
@@ -691,12 +885,12 @@ async function tick() {
     if ((live() < before || !live()) && !busy) {
       await load()
       sidebar()
-      if (tab === "chat") {
+      if (tab === "chat" && !historyView.active) {
         if (!draft) renderChat()
         else {
           const thread = $("#stream .thread")
           if (thread) {
-            thread.innerHTML = `${state.messages.length === 120 ? btn("history", "history", "更早的消息", "soft earlier") : ""}${state.messages.length ? state.messages.map(message).join("") : welcome()}<div id="typing"></div>`
+            thread.innerHTML = threadMarkup()
             scrollChat()
           }
         }

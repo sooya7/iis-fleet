@@ -75,15 +75,30 @@ function toast(text) {
   clearTimeout(toastTimer)
   toastTimer = setTimeout(() => el.classList.remove("visible"), 3600)
 }
+let modalSeq = 0
+function invalidateHistoryNav() {
+  historyReqSeq++
+  windowReqSeq++
+}
 function modal(title, html, footer = "", wide = false) {
   const d = $("#dialog")
+  if (d.dataset.history === "1") invalidateHistoryNav()
+  modalSeq++
   delete d.dataset.run
   delete d.dataset.modelReq
+  delete d.dataset.history
   d.className = wide ? "wide" : ""
   d.innerHTML = `<div class="dialogTitle"><h2>${esc(title)}</h2>${btn("close", "x", "", "icon", "", "关闭")}</div><div class="dialogBody">${html}</div>${footer ? `<footer>${footer}</footer>` : ""}`
   if (!d.open) d.showModal()
 }
-const close = () => $("#dialog").close()
+function close() {
+  const d = $("#dialog")
+  if (d?.dataset?.history === "1") {
+    invalidateHistoryNav()
+    delete d.dataset.history
+  }
+  if (d?.open) d.close()
+}
 let confirmed = null
 function confirmIt(title, body, go, yes = "确认", danger = false) {
   confirmed = go
@@ -101,13 +116,20 @@ const nav = {
   memory: ["notebook-tabs", "长期记忆"],
   settings: ["settings", "设置"],
 }
+const HISTORY_PAGE_SIZE = 40,
+  HISTORY_WINDOW_SIDE = 30,
+  HISTORY_WINDOW_STEP = 40,
+  HISTORY_WINDOW_CAP = 120
 let state,
   tab = "chat",
   draft = "",
   busy = false,
   partial = "",
   showRail = localStorage.rail !== "off",
-  allMessages = [],
+  historyView = { active: false, hasOlder: false, hasNewer: false, focusId: "" },
+  historyReqSeq = 0,
+  windowReqSeq = 0,
+  historyState = { query: "", items: [], nextCursor: "", hasMore: false, loading: false },
   job,
   memTerm = "",
   filter = "all",
@@ -127,8 +149,18 @@ const modelText = () =>
       ? agentName(state.config.LocalAgent)
       : "选择聊天模型"
 const activeModels = (n) => [...(n?.agents || []), ...(n?.adapters || [])]
-async function load() {
-  state = await api("state")
+function syncDraftFromPrompt() {
+  const p = $("#prompt")
+  if (p) draft = p.value
+}
+async function load(resetWindow = false) {
+  const next = await api("state")
+  if (resetWindow || !historyView.active || !state) {
+    state = next
+    historyView = { active: false, hasOlder: !!next.hasOlderMessages, hasNewer: false, focusId: "" }
+  } else {
+    state = { ...next, messages: state.messages }
+  }
   document.documentElement.dataset.theme = state.config.Theme
 }
 function sidebar() {
@@ -180,6 +212,7 @@ function go(k) {
     modelReqSeq++
     lastModelQuery = null
   }
+  windowReqSeq++
   close()
   tab = k
   render()
@@ -312,10 +345,23 @@ function rail() {
      : "<p>把常用偏好或项目约定留在这里。</p>"
  }</section>`
 }
-function renderChat() {
-  $("#view").innerHTML = `<div class="room"><div id="stream"><div class="thread">
- ${state.messages.length === 120 ? btn("history", "history", "更早的消息", "soft earlier") : ""}
- ${state.messages.length ? state.messages.map(message).join("") : welcome()}<div id="typing"></div></div></div>
+function threadMarkup() {
+  const topNav = historyView.hasOlder
+    ? `<div class="threadNav top">${btn("olderWindow", "arrow-up", "查看上一段", "soft")}${btn("history", "search", "查找记录", "quiet")}</div>`
+    : ""
+  const body = state.messages.length ? state.messages.map(message).join("") : welcome()
+  const bottomNav =
+    historyView.active && historyView.hasNewer
+      ? `<div class="threadNav bottom">${btn("newerWindow", "arrow-down", "查看下一段", "soft")}${btn("latestChat", "arrow-down-to-line", "返回最新消息", "primary")}</div>`
+      : ""
+  return `${topNav}${body}${bottomNav}<div id="typing"></div>`
+}
+function renderChat(scrollMode = "bottom") {
+  const historyBar = historyView.active
+    ? `<div class="historyBar" role="status">${ico("history", 16)}<span>正在查看历史消息上下文 · 未在最新位置</span>${btn("latestChat", "arrow-down-to-line", "返回最新消息", "primary smallBtn")}</div>`
+    : ""
+  $("#view").innerHTML = `<div class="room">${historyBar}<div id="stream"><div class="thread">
+ ${threadMarkup()}</div></div>
  <div class="composerWrap"><div class="composer">
  <textarea id="prompt" placeholder="给 Fleet 发消息，或输入 @ 选择 Agent…" rows="1" maxlength="16000">${esc(draft)}</textarea>
  <div class="row">${btn("choose", state.config.Chat === "guide" ? "plug" : "bot", modelText(), "model", "", modelText())}
@@ -326,7 +372,15 @@ function renderChat() {
  ${showRail ? `<aside id="rail">${rail()}</aside>` : ""}`
   sizeBox()
   if (busy) typing()
-  scrollChat()
+  if (scrollMode === "focus" && historyView.focusId) {
+    const el = document.getElementById("msg-" + historyView.focusId)
+    if (el) {
+      el.scrollIntoView({ block: "center" })
+      el.classList.add("focus")
+    }
+  } else if (scrollMode === "bottom") {
+    scrollChat()
+  }
 }
 function sizeBox() {
   let t = $("#prompt")
@@ -369,6 +423,10 @@ async function send(text) {
   }
   clearTimeout(draftTimer)
   const keep = draft
+  windowReqSeq++
+  if (historyView.active) {
+    await load(true)
+  }
   busy = true
   partial = ""
   draft = ""
@@ -405,7 +463,7 @@ async function send(text) {
   } finally {
     busy = false
     partial = ""
-    await load()
+    await load(true)
     if (tab === "chat") {
       render()
       $("#prompt").focus()
