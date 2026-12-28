@@ -78,6 +78,7 @@ function toast(text) {
 function modal(title, html, footer = "", wide = false) {
   const d = $("#dialog")
   delete d.dataset.run
+  delete d.dataset.modelReq
   d.className = wide ? "wide" : ""
   d.innerHTML = `<div class="dialogTitle"><h2>${esc(title)}</h2>${btn("close", "x", "", "icon", "", "关闭")}</div><div class="dialogBody">${html}</div>${footer ? `<footer>${footer}</footer>` : ""}`
   if (!d.open) d.showModal()
@@ -114,6 +115,8 @@ let state,
   syncing = false,
   currentRun = "",
   lastModelList = [],
+  lastModelQuery = null,
+  modelReqSeq = 0,
   draftTimer,
   submitting = false
 const live = () => state.runs.filter((r) => r.State === "running").length
@@ -173,6 +176,10 @@ function render() {
 }
 function go(k) {
   if (!Object.hasOwn(nav, k)) return
+  if (tab === "settings" && k !== "settings") {
+    modelReqSeq++
+    lastModelQuery = null
+  }
   close()
   tab = k
   render()

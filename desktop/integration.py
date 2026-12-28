@@ -5,6 +5,10 @@ import http.server,json,os,pathlib,subprocess,tempfile,threading,time
 from playwright.sync_api import sync_playwright, expect
 from pathlib import Path
 calls=[]
+slow_a_started=threading.Event()
+slow_a_release=threading.Event()
+slow_a_err_started=threading.Event()
+slow_a_err_release=threading.Event()
 class Mock(http.server.BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def do_GET(self):
@@ -12,6 +16,25 @@ class Mock(http.server.BaseHTTPRequestHandler):
             self.send_response(401)
             self.end_headers()
             self.wfile.write(b'{"error":"RAW_UPSTREAM_BODY_SECRET sk-temp-leak-token Authorization: Bearer"}')
+            return
+        if self.path=='/v1-slow-a/models':
+            slow_a_started.set()
+            slow_a_release.wait(5)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"data":[{"id":"model-a-only"}]}')
+            return
+        if self.path=='/v1-slow-a-err/models':
+            slow_a_err_started.set()
+            slow_a_err_release.wait(5)
+            self.send_response(401)
+            self.end_headers()
+            self.wfile.write(b'{"error":"STALE_A_ERROR_SHOULD_NOT_APPEAR"}')
+            return
+        if self.path=='/v1-b/models':
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"data":[{"id":"model-b-only"}]}')
             return
         assert self.path=='/v1/models', self.path
         self.send_response(200)
@@ -123,6 +146,71 @@ sys.exit(1)
             p.reload();p.locator('#prompt').wait_for();go('settings')
             expect(p.locator('[name=Base]')).to_have_value('')
             expect(p.locator('[name=Alias]')).to_have_value('host-alpha')
+            # Stale model-fetch protection: changed draft discards slow A success and slow A error
+            base_a='http://127.0.0.1:'+str(server.server_port)+'/v1-slow-a'
+            base_a_err='http://127.0.0.1:'+str(server.server_port)+'/v1-slow-a-err'
+            base_b='http://127.0.0.1:'+str(server.server_port)+'/v1-b'
+            slow_a_started.clear();slow_a_release.clear()
+            p.locator('[name=Base]').fill(base_a)
+            click('models')
+            assert slow_a_started.wait(3),'slow A request did not start'
+            p.locator('[name=Base]').fill(base_b)
+            slow_a_release.set()
+            p.wait_for_timeout(200)
+            expect(p.locator('#dialog')).not_to_be_visible()
+            assert p.locator('#modelList option').count()==0
+            expect(p.locator('[name=Base]')).to_have_value(base_b)
+            expect(p.locator('[name=Model]')).to_have_value('')
+            slow_a_err_started.clear();slow_a_err_release.clear()
+            p.locator('[name=Base]').fill(base_a_err)
+            click('models')
+            assert slow_a_err_started.wait(3),'slow A error request did not start'
+            p.locator('[name=Base]').fill(base_b)
+            slow_a_err_release.set()
+            p.wait_for_timeout(200)
+            expect(p.locator('#dialog')).not_to_be_visible()
+            expect(p.locator('#toast')).not_to_have_class('visible')
+            # Out-of-order concurrent fetches: B finishes before slow A; late A success does not overwrite B
+            slow_a_started.clear();slow_a_release.clear()
+            p.locator('[name=Base]').fill(base_a)
+            click('models')
+            assert slow_a_started.wait(3),'slow A concurrent request did not start'
+            p.locator('[name=Base]').fill(base_b)
+            click('models')
+            expect(p.locator('#dialog')).to_be_visible()
+            expect(p.locator('#available')).to_contain_text('model-b-only')
+            slow_a_release.set()
+            p.wait_for_timeout(200)
+            expect(p.locator('#dialog')).to_be_visible()
+            expect(p.locator('#available')).to_contain_text('model-b-only')
+            assert 'model-a-only' not in p.locator('#available').inner_text()
+            click('pickModel','#available')
+            expect(p.locator('[name=Base]')).to_have_value(base_b)
+            expect(p.locator('[name=Model]')).to_have_value('model-b-only')
+            p.reload();p.locator('#prompt').wait_for();go('settings')
+            expect(p.locator('[name=Base]')).to_have_value(base_b)
+            expect(p.locator('[name=Model]')).to_have_value('model-b-only')
+            # Out-of-order late A error does not inject alert into B's open modal
+            slow_a_err_started.clear();slow_a_err_release.clear()
+            p.locator('[name=Base]').fill(base_a_err)
+            click('models')
+            assert slow_a_err_started.wait(3),'slow A concurrent error request did not start'
+            p.locator('[name=Base]').fill(base_b)
+            click('models')
+            expect(p.locator('#dialog')).to_be_visible()
+            expect(p.locator('#available')).to_contain_text('model-b-only')
+            slow_a_err_release.set()
+            p.wait_for_timeout(200)
+            assert p.locator('#dialog .alertNote').count()==0
+            expect(p.locator('#available')).to_contain_text('model-b-only')
+            # Choice revalidation: mutating Base after modal opens prevents saving mismatched (new Base, old model)
+            p.locator('#apiSection [name=Base]').evaluate('(el,v)=>{el.value=v}','http://127.0.0.1:'+str(server.server_port)+'/v1')
+            click('pickModel','#available')
+            expect(p.locator('#dialog')).not_to_be_visible()
+            expect(p.locator('#toast')).to_contain_text('接口地址或密钥已变更')
+            p.reload();p.locator('#prompt').wait_for();go('settings')
+            expect(p.locator('[name=Base]')).to_have_value(base_b)
+            expect(p.locator('[name=Model]')).to_have_value('model-b-only')
             # Configure API even when SSH input holds invalid unsaved text
             p.locator('[name=Alias]').fill('bad host --option')
             p.locator('[name=Base]').fill('http://127.0.0.1:'+str(server.server_port)+'/v1')

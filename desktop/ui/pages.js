@@ -8,8 +8,47 @@ function toggle(name, label, value, help = "") {
 }
 const title = (s, desc, ic) =>
   `<div class="blockTitle"><i class="box">${ico(ic, 19)}</i><div><h2>${s}</h2><p>${desc}</p></div></div>`
+function normalizeApiBase(v) {
+  return String(v ?? "")
+    .trim()
+    .replace(/\/+$/, "")
+}
+function currentModelQuery() {
+  const sec = $("#apiSection")
+  if (tab !== "settings" || !sec) return null
+  return {
+    base: normalizeApiBase(sec.querySelector("[name=Base]")?.value),
+    key: String(sec.querySelector("[name=Key]")?.value ?? "").trim(),
+    hasKey: !!state?.config?.HasKey,
+    savedBase: normalizeApiBase(state?.config?.Base),
+  }
+}
+function sameModelQuery(a, b) {
+  return !!a && !!b && a.base === b.base && a.key === b.key && a.hasKey === b.hasKey && a.savedBase === b.savedBase
+}
+function invalidateModelFetch() {
+  modelReqSeq++
+  lastModelList = []
+  lastModelQuery = null
+  const listEl = $("#modelList")
+  if (listEl) listEl.innerHTML = ""
+  const btnEl = $("#apiSection [data-act=models]")
+  if (btnEl) {
+    btnEl._run = null
+    btnEl.disabled = false
+  }
+  const d = $("#dialog")
+  if (d?.open && d.dataset.modelReq) close()
+}
 function apiSectionHTML() {
   const s = state.config
+  const datalistModels =
+    lastModelQuery &&
+    !lastModelQuery.key &&
+    lastModelQuery.base === normalizeApiBase(s.Base) &&
+    lastModelQuery.hasKey === !!s.HasKey
+      ? lastModelList
+      : []
   return `<section class="panel" id="apiSection">${title("聊天与模型", "聊天记录保留在这台电脑上，切换服务后继续同一段对话。", "message-circle")}
  <div class="grid two">${select(
    "Chat",
@@ -32,7 +71,7 @@ function apiSectionHTML() {
  )}</div>
  <div class="grid two">${field("Base", "接口根地址", s.Base, 'placeholder="https://你的网关/v1" spellcheck="false"') + field("Key", "API 密钥", "", 'type="password" autocomplete="new-password" placeholder="' + (s.HasKey ? "已保存 · 留空不变" : "可留空 · Windows 用户保护") + '"')}</div>
  <div class="grid two">${field("Model", "模型 ID", s.Model, 'placeholder="手动填写或拉取后选择" list="modelList"')}<div class="row end">${btn("models", "refresh-cw", "获取模型", "soft")}</div></div>
- <datalist id="modelList">${opts(lastModelList, "")}</datalist>
+ <datalist id="modelList">${opts(datalistModels, "")}</datalist>
  <div class="row spread footRow"><small>${s.HasKey ? "已保存接口密钥，留空保存不会清除。" : "可独立配置模型接口，不影响控制端连接。"}</small><div class="row">${s.HasKey ? btn("clearKey", "trash-2", "清除旧密钥", "soft") : ""}${btn("saveApi", "check", "保存模型设置", "primary")}</div></div></section>`
 }
 function sshSectionHTML() {
@@ -76,18 +115,52 @@ function refreshSettingsSection(id, htmlFn) {
   header()
 }
 async function fetchModels() {
+  const query = currentModelQuery()
+  if (!query) return
+  const reqId = ++modelReqSeq
   const sec = $("#apiSection")
   const base = sec.querySelector("[name=Base]").value
   const key = sec.querySelector("[name=Key]").value
-  const list = await api("models", { Base: base, Key: key })
+  let list
+  try {
+    list = await api("models", { Base: base, Key: key })
+  } catch (e) {
+    if (reqId !== modelReqSeq || !sameModelQuery(query, currentModelQuery())) return
+    throw e
+  }
+  if (reqId !== modelReqSeq || !sameModelQuery(query, currentModelQuery())) return
   lastModelList = list
-  if (tab !== "settings") return
-  $("#modelList").innerHTML = opts(lastModelList, "")
+  lastModelQuery = { ...query, reqId }
+  const listEl = $("#modelList")
+  if (listEl) listEl.innerHTML = opts(lastModelList, "")
   modal(
     "选择模型",
     `<input id="modelFilter" class="full" placeholder="搜索 ${lastModelList.length} 个模型"><div id="available"></div>`,
   )
+  $("#dialog").dataset.modelReq = String(reqId)
   modelChoices("")
+}
+async function pickModel(modelId) {
+  const d = $("#dialog")
+  const modalReq = Number(d?.dataset?.modelReq || 0)
+  const cur = currentModelQuery()
+  if (
+    !modalReq ||
+    !lastModelQuery ||
+    modalReq !== lastModelQuery.reqId ||
+    modalReq !== modelReqSeq ||
+    !sameModelQuery(lastModelQuery, cur) ||
+    !lastModelList.includes(modelId)
+  ) {
+    close()
+    toast("接口地址或密钥已变更，请重新获取模型")
+    return
+  }
+  const chosenBase = lastModelQuery.base
+  close()
+  $("#apiSection [name=Model]").value = modelId
+  $("#apiSection [name=Chat]").value = "api"
+  return saveApiSettings({ Base: chosenBase, Model: modelId, Chat: "api" })
 }
 async function saveApiSettings(overrides = {}) {
   const sec = $("#apiSection")
@@ -101,6 +174,19 @@ async function saveApiSettings(overrides = {}) {
   const key = val("Key")
   await api("configureApi", { Config: c, Key: key })
   await load()
+  modelReqSeq++
+  if (!lastModelQuery || lastModelQuery.base !== normalizeApiBase(state.config.Base)) {
+    lastModelList = []
+    lastModelQuery = null
+  } else {
+    lastModelQuery = {
+      base: normalizeApiBase(state.config.Base),
+      key: "",
+      hasKey: !!state.config.HasKey,
+      savedBase: normalizeApiBase(state.config.Base),
+      reqId: modelReqSeq,
+    }
+  }
   refreshSettingsSection("apiSection", apiSectionHTML)
   toast("模型设置已保存")
 }
@@ -111,6 +197,7 @@ function clearApiKey() {
     async () => {
       await api("clearKey")
       await load()
+      invalidateModelFetch()
       refreshSettingsSection("apiSection", apiSectionHTML)
       toast("已清除保存的密钥")
     },

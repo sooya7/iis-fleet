@@ -141,10 +141,7 @@ async function action(act, x) {
     case "models":
       return fetchModels()
     case "pickModel":
-      close()
-      $("#apiSection [name=Model]").value = x
-      $("#apiSection [name=Chat]").value = "api"
-      return saveApiSettings({ Model: x, Chat: "api" })
+      return pickModel(x)
     case "sync":
       return sync()
     case "diagnose": {
@@ -345,10 +342,14 @@ document.addEventListener("click", (e) => {
   if (!b || b.disabled) return
   e.preventDefault()
   const { act, arg } = b.dataset
+  const run = Symbol()
+  b._run = run
   b.disabled = true
   action(act, arg || "")
     .catch(issue)
-    .finally(() => (b.disabled = false))
+    .finally(() => {
+      if (b._run === run) b.disabled = false
+    })
 })
 document.addEventListener("submit", (e) => e.preventDefault())
 document.addEventListener("input", (e) => {
@@ -369,9 +370,19 @@ document.addEventListener("input", (e) => {
   }
   if (id === "historySearch") historyRows(value)
   if (id === "modelFilter") modelChoices(value)
+  if (tab === "settings" && e.target.closest("#apiSection") && (e.target.name === "Base" || e.target.name === "Key"))
+    invalidateModelFetch()
   if (tab === "build" && e.target.closest("#view") && e.target.tagName !== "SELECT") readSteps()
 })
 document.addEventListener("change", (e) => {
+  if (
+    tab === "settings" &&
+    e.target.closest("#apiSection") &&
+    (e.target.name === "Base" || e.target.name === "Key") &&
+    lastModelQuery &&
+    !sameModelQuery(lastModelQuery, currentModelQuery())
+  )
+    invalidateModelFetch()
   if (e.target.id === "loopYes") {
     readLoop()
     job.rounds = job.rounds || 2
