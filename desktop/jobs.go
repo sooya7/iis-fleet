@@ -311,7 +311,7 @@ func summary(a *App) string {
 	a.load("config", "synced", &stamp)
 	var rows []string
 	for _, r := range entries[Run](a, "runs") {
-		rows = append(rows, r.Title+" "+r.State)
+		rows = append(rows, briefTitle(r)+" "+r.State)
 	}
 	if len(rows) > 8 {
 		rows = rows[len(rows)-8:]

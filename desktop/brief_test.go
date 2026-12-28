@@ -229,18 +229,19 @@ func TestScheduledBriefDeduplicationAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	steps := []Step{{Name: "s1", Node: "local", Action: "health"}, {Name: "s2", Node: "local", Action: "health"}}
-	skey := loopScheduleKey("定时巡检", steps)
+	loopA := id()
+	loopB := id()
+	loopC := id()
 
-	recordRound := func(app *App, title, state string, results map[string]Result) bool {
+	recordRound := func(app *App, loopID, title, state string, results map[string]Result) (string, bool) {
 		t.Helper()
 		r := Run{
-			ID:          id(),
-			Title:       title,
-			State:       state,
-			Steps:       steps,
-			Results:     results,
-			LoopID:      "loop-1",
-			ScheduleKey: skey,
+			ID:      id(),
+			Title:   title,
+			State:   state,
+			Steps:   steps,
+			Results: results,
+			LoopID:  loopID,
 		}
 		if err := app.save("runs", r.ID, r); err != nil {
 			t.Fatal(err)
@@ -249,63 +250,151 @@ func TestScheduledBriefDeduplicationAndRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return emitted
+		return r.ID, emitted
 	}
 
 	okRes := map[string]Result{"s1": {State: "success"}, "s2": {State: "success"}}
 	failRes := map[string]Result{"s1": {State: "success"}, "s2": {State: "failed"}}
 
-	// Round 1 success -> emits once.
-	if !recordRound(a, "定时巡检 · 第 1/5 轮", "success", okRes) {
-		t.Fatal("expected first scheduled success to emit")
+	// Loop A Round 1 success -> emits once.
+	runA1, emitted := recordRound(a, loopA, "定时巡检 · 第 1/5 轮", "success", okRes)
+	if !emitted {
+		t.Fatal("expected first scheduled success for loopA to emit")
 	}
-	// Round 2 & 3 identical success -> suppressed (no flood).
-	if recordRound(a, "定时巡检 · 第 2/5 轮", "success", okRes) {
-		t.Fatal("expected second identical scheduled success to be suppressed")
+	// Loop B with IDENTICAL title and steps completes Round 1 -> MUST also emit (no cross-schedule suppression).
+	runB1, emitted := recordRound(a, loopB, "定时巡检 · 第 1/5 轮", "success", okRes)
+	if !emitted {
+		t.Fatal("expected first scheduled success for distinct loopB with identical title/steps to emit")
 	}
-	if recordRound(a, "定时巡检 · 第 3/5 轮", "success", okRes) {
-		t.Fatal("expected third identical scheduled success to be suppressed")
+	// Loop A Round 2 & 3 identical success -> suppressed within loopA.
+	if _, emitted := recordRound(a, loopA, "定时巡检 · 第 2/5 轮", "success", okRes); emitted {
+		t.Fatal("expected second identical scheduled success within loopA to be suppressed")
 	}
-	// Round 4 failure -> surfaces once.
-	if !recordRound(a, "定时巡检 · 第 4/5 轮", "failed", failRes) {
-		t.Fatal("expected scheduled failure to surface")
+	if _, emitted := recordRound(a, loopA, "定时巡检 · 第 3/5 轮", "success", okRes); emitted {
+		t.Fatal("expected third identical scheduled success within loopA to be suppressed")
 	}
-	// Round 5 identical failure -> suppressed (failure surfaced once).
-	if recordRound(a, "定时巡检 · 第 5/5 轮", "failed", failRes) {
-		t.Fatal("expected repeated identical scheduled failure to be suppressed")
+	// Loop A Round 4 failure -> surfaces once.
+	if _, emitted := recordRound(a, loopA, "定时巡检 · 第 4/5 轮", "failed", failRes); !emitted {
+		t.Fatal("expected scheduled failure for loopA to surface")
 	}
-	// Round 6 recovery -> surfaces once with Recovered=true.
-	if !recordRound(a, "定时巡检 · 第 1/3 轮", "success", okRes) {
-		t.Fatal("expected scheduled recovery to surface")
+	// Loop C (new schedule instance with identical title and steps) completes Round 1 -> emits normally and MUST NOT be marked recovered.
+	runC1, emitted := recordRound(a, loopC, "定时巡检 · 第 1/5 轮", "success", okRes)
+	if !emitted {
+		t.Fatal("expected first scheduled success for distinct loopC to emit")
 	}
-	// Round 7 identical post-recovery success -> suppressed.
-	if recordRound(a, "定时巡检 · 第 2/3 轮", "success", okRes) {
-		t.Fatal("expected post-recovery identical success to be suppressed")
+	// Loop A Round 5 identical failure -> suppressed within loopA.
+	if _, emitted := recordRound(a, loopA, "定时巡检 · 第 5/5 轮", "failed", failRes); emitted {
+		t.Fatal("expected repeated identical scheduled failure within loopA to be suppressed")
+	}
+	// Loop A Round 6 recovery -> surfaces once with Recovered=true.
+	if _, emitted := recordRound(a, loopA, "定时巡检 · 第 6/7 轮", "success", okRes); !emitted {
+		t.Fatal("expected scheduled recovery for loopA to surface")
+	}
+	// Loop A Round 7 identical post-recovery success -> suppressed.
+	if _, emitted := recordRound(a, loopA, "定时巡检 · 第 7/7 轮", "success", okRes); emitted {
+		t.Fatal("expected post-recovery identical success within loopA to be suppressed")
 	}
 
-	// Restart persists schedule brief state -> Round 8 identical success still suppressed.
+	// Restart persists per-LoopID brief state -> Loop A & Loop B identical success still suppressed, zero duplicates.
 	a.close()
 	a, err = openApp(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.close()
-	if recordRound(a, "定时巡检 · 第 3/3 轮", "success", okRes) {
-		t.Fatal("expected identical success after restart to remain suppressed")
+	if _, emitted := recordRound(a, loopA, "定时巡检 · 第 8/8 轮", "success", okRes); emitted {
+		t.Fatal("expected identical success for loopA after restart to remain suppressed")
+	}
+	if _, emitted := recordRound(a, loopB, "定时巡检 · 第 2/5 轮", "success", okRes); emitted {
+		t.Fatal("expected identical success for loopB after restart to remain suppressed")
 	}
 
 	msgs := entries[Entry](a, "messages")
-	if len(msgs) != 3 {
-		t.Fatalf("expected exactly 3 briefs (initial ok, failure, recovery), got %d: %+v", len(msgs), msgs)
+	if len(msgs) != 5 {
+		t.Fatalf("expected exactly 5 briefs (loopA ok, loopB ok, loopA fail, loopC ok, loopA recovery), got %d: %+v", len(msgs), msgs)
 	}
-	if msgs[0].Brief.State != "success" || msgs[0].Brief.Recovered {
-		t.Fatalf("unexpected brief[0]: %+v", msgs[0].Brief)
+	if msgs[0].RunID != runA1 || msgs[0].Brief.State != "success" || msgs[0].Brief.Recovered {
+		t.Fatalf("unexpected brief[0] (loopA ok): %+v", msgs[0].Brief)
 	}
-	if msgs[1].Brief.State != "failed" || msgs[1].Brief.FirstIssueStep != 2 || msgs[1].Brief.FirstIssueLabel != "失败" {
-		t.Fatalf("unexpected brief[1]: %+v", msgs[1].Brief)
+	if msgs[1].RunID != runB1 || msgs[1].Brief.State != "success" || msgs[1].Brief.Recovered {
+		t.Fatalf("unexpected brief[1] (loopB ok): %+v", msgs[1].Brief)
 	}
-	if msgs[2].Brief.State != "success" || !msgs[2].Brief.Recovered || !strings.Contains(msgs[2].Text, "已恢复") {
-		t.Fatalf("unexpected brief[2] recovery: %+v text=%q", msgs[2].Brief, msgs[2].Text)
+	if msgs[2].Brief.State != "failed" || msgs[2].Brief.FirstIssueStep != 2 || msgs[2].Brief.FirstIssueLabel != "失败" {
+		t.Fatalf("unexpected brief[2] (loopA fail): %+v", msgs[2].Brief)
+	}
+	if msgs[3].RunID != runC1 || msgs[3].Brief.State != "success" || msgs[3].Brief.Recovered || strings.Contains(msgs[3].Text, "已恢复") {
+		t.Fatalf("distinct loopC must never be marked recovered: %+v text=%q", msgs[3].Brief, msgs[3].Text)
+	}
+	if msgs[4].Brief.State != "success" || !msgs[4].Brief.Recovered || !strings.Contains(msgs[4].Text, "已恢复") {
+		t.Fatalf("unexpected brief[4] (loopA recovery): %+v text=%q", msgs[4].Brief, msgs[4].Text)
+	}
+}
+
+func TestRunBriefAvoidsAutoDerivedPromptTitles(t *testing.T) {
+	a := testApp(t)
+	const secretPrompt = "PRIVATE_PROMPT_SECRET_4491 check production credentials"
+	derivedPrefix := cut(secretPrompt, 34)
+
+	// 1. Direct run whose Title was auto-derived from the first ask prompt.
+	runID := id()
+	r := Run{
+		ID:    runID,
+		Title: derivedPrefix,
+		State: "success",
+		Steps: []Step{{Name: "s1", Node: "local", Agent: "claude", Action: "ask", Prompt: secretPrompt}},
+		Results: map[string]Result{
+			"s1": {State: "success", Output: "ok"},
+		},
+	}
+	if err := a.save("runs", r.ID, r); err != nil {
+		t.Fatal(err)
+	}
+	emitted, err := a.recordRunBrief(&r)
+	if err != nil || !emitted {
+		t.Fatalf("expected brief to emit: emitted=%v err=%v", emitted, err)
+	}
+
+	// 2. Loop run whose Title has a prompt-derived prefix + round suffix.
+	loopRunID := id()
+	lr := Run{
+		ID:     loopRunID,
+		LoopID: id(),
+		Title:  derivedPrefix + " · 第 1/2 轮",
+		State:  "failed",
+		Steps:  []Step{{Name: "s1", Node: "local", Agent: "claude", Action: "ask", Prompt: secretPrompt}},
+		Results: map[string]Result{
+			"s1": {State: "failed", Output: "PRIVATE_OUTPUT_9911"},
+		},
+	}
+	if err := a.save("runs", lr.ID, lr); err != nil {
+		t.Fatal(err)
+	}
+	emitted, err = a.recordRunBrief(&lr)
+	if err != nil || !emitted {
+		t.Fatalf("expected loop brief to emit: emitted=%v err=%v", emitted, err)
+	}
+
+	msgs := entries[Entry](a, "messages")
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 briefs, got %d", len(msgs))
+	}
+	for i, m := range msgs {
+		raw, _ := json.Marshal(m)
+		if strings.Contains(string(raw), "PRIVATE_PROMPT_SECRET_4491") || strings.Contains(string(raw), "PRIVATE_OUTPUT_9911") {
+			t.Fatalf("brief[%d] leaked auto-derived prompt title or output: %s", i, string(raw))
+		}
+	}
+	if msgs[0].RunID != runID || msgs[0].Brief.RunID != runID || msgs[0].Brief.Title != "Agent 任务" {
+		t.Fatalf("unexpected sanitized direct brief: %+v", msgs[0].Brief)
+	}
+	if msgs[1].RunID != loopRunID || msgs[1].Brief.RunID != loopRunID || msgs[1].Brief.Title != "循环任务 · 第 1/2 轮" {
+		t.Fatalf("unexpected sanitized loop brief: %+v", msgs[1].Brief)
+	}
+
+	// Outbound ShareStatus summary must also avoid repeating prompt-derived titles.
+	sum := summary(a)
+	if strings.Contains(sum, "PRIVATE_PROMPT_SECRET_4491") {
+		t.Fatalf("summary() leaked prompt-derived run title: %q", sum)
 	}
 }
 

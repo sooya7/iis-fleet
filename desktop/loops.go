@@ -51,7 +51,6 @@ func (a *App) queueLoop(r Run, rounds, minutes int, carry bool) (string, error) 
 	a.wg.Add(1)
 	prevSettings := a.settings().Alias
 	profile, _ := json.Marshal(entries[Project](a, "projects"))
-	scheduleKey := loopScheduleKey(r.Title, r.Steps)
 	go func() {
 		defer a.wg.Done()
 		defer func() { cancel(); a.guard.Lock(); delete(a.loops, l.ID); a.guard.Unlock() }()
@@ -67,7 +66,7 @@ func (a *App) queueLoop(r Run, rounds, minutes int, carry bool) (string, error) 
 				finish("blocked", "配置已变更，请重新检查流程")
 				return
 			}
-			run := Run{ID: id(), Title: fmt.Sprintf("%s · 第 %d/%d 轮", cut(r.Title, 75), l.Done+1, l.Total), Steps: append([]Step{}, r.Steps...), LoopID: l.ID, ScheduleKey: scheduleKey}
+			run := Run{ID: id(), Title: fmt.Sprintf("%s · 第 %d/%d 轮", cut(r.Title, 75), l.Done+1, l.Total), Steps: append([]Step{}, r.Steps...), LoopID: l.ID}
 			if l.Carry && l.Done > 0 {
 				data, _ := json.Marshal(M{"previous_result": output})
 				run.Steps[0].Prompt += "\n\n" + string(data)

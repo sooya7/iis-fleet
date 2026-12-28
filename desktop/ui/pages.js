@@ -470,7 +470,7 @@ function validateJob() {
         ? "节点状态检查"
         : job.Steps[0].Action === "version"
           ? "CLI 版本检查"
-          : job.Steps[0].Prompt.trim().slice(0, 34)
+          : "Agent 任务"
 }
 function reviewJob() {
   validateJob()

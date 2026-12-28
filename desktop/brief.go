@@ -1,8 +1,6 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -33,20 +31,57 @@ type scheduleBriefState struct {
 	LastRunID string `json:"lastRunId,omitempty"`
 }
 
-func loopScheduleKey(title string, steps []Step) string {
-	h := sha256.New()
-	h.Write([]byte(cleanBriefTitle(title)))
-	h.Write([]byte{0})
-	h.Write(plan(steps))
-	return hex.EncodeToString(h.Sum(nil))[:32]
+func cleanSpaces(raw string) string {
+	return strings.Join(strings.Fields(raw), " ")
 }
 
-func cleanBriefTitle(raw string) string {
-	s := strings.Join(strings.Fields(raw), " ")
-	if s == "" {
-		return "未命名任务"
+func defaultBriefLabel(r Run) string {
+	if r.LoopID != "" {
+		return "循环任务"
 	}
-	return cut(s, 60)
+	if len(r.Steps) > 0 {
+		switch r.Steps[0].Action {
+		case "health":
+			return "节点状态检查"
+		case "version":
+			return "CLI 版本检查"
+		case "ask":
+			return "Agent 任务"
+		}
+	}
+	return "后台任务"
+}
+
+func isPromptDerivedTitle(base string, steps []Step) bool {
+	if base == "" {
+		return true
+	}
+	lowBase := strings.ToLower(base)
+	for _, s := range steps {
+		normPrompt := cleanSpaces(s.Prompt)
+		if normPrompt == "" {
+			continue
+		}
+		lowPrompt := strings.ToLower(normPrompt)
+		if strings.HasPrefix(lowPrompt, lowBase) || strings.HasPrefix(lowBase, lowPrompt) || strings.Contains(lowPrompt, lowBase) {
+			return true
+		}
+	}
+	return false
+}
+
+func briefTitle(r Run) string {
+	raw := cleanSpaces(r.Title)
+	base := raw
+	suffix := ""
+	if idx := strings.LastIndex(raw, " · 第 "); idx >= 0 && strings.HasSuffix(raw, "轮") {
+		suffix = raw[idx:]
+		base = strings.TrimSpace(raw[:idx])
+	}
+	if isPromptDerivedTitle(base, r.Steps) {
+		return cut(defaultBriefLabel(r)+suffix, 60)
+	}
+	return cut(base+suffix, 60)
 }
 
 func normalizeRunState(raw string) string {
@@ -75,7 +110,7 @@ func runStateLabel(state string, recovered bool) string {
 }
 
 func buildRunBrief(r Run, recovered bool) (RunBrief, string) {
-	title := cleanBriefTitle(r.Title)
+	title := briefTitle(r)
 	state := normalizeRunState(r.State)
 
 	var (
@@ -293,9 +328,10 @@ func (a *App) recordRunBrief(r *Run) (bool, error) {
 		}
 
 		suppress := false
-		if cur.ScheduleKey != "" {
+		if cur.LoopID != "" {
+			scheduleKey := "loop:" + cur.LoopID
 			var prev scheduleBriefState
-			if raw := briefsB.Get([]byte(cur.ScheduleKey)); raw != nil {
+			if raw := briefsB.Get([]byte(scheduleKey)); raw != nil {
 				_ = json.Unmarshal(raw, &prev)
 			}
 			sig := briefSignature(brief)
@@ -318,7 +354,7 @@ func (a *App) recordRunBrief(r *Run) (bool, error) {
 			}
 			if data, e := json.Marshal(nextPrev); e != nil {
 				return e
-			} else if e := briefsB.Put([]byte(cur.ScheduleKey), data); e != nil {
+			} else if e := briefsB.Put([]byte(scheduleKey), data); e != nil {
 				return e
 			}
 		}

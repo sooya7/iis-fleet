@@ -29,6 +29,143 @@ function putDraft(text) {
   sizeBox()
   api("draft", { Text: text }).catch((e) => toast(e.message))
 }
+function buildResultChatDraft(run) {
+  if (!run) return "请帮我看一下这次任务的结果。"
+  const steps = Array.isArray(run.Steps) ? run.Steps : []
+  const results = run.Results && typeof run.Results === "object" ? run.Results : {}
+  let total = steps.length
+  let done = 0
+  let failed = 0
+  let cancelled = 0
+  let uncertain = 0
+  let firstFailStep = 0
+  let firstFailLabel = ""
+  let firstUncertainStep = 0
+  let firstUncertainLabel = ""
+
+  let state = ["success", "failed", "cancelled", "uncertain", "running"].includes(run.State)
+    ? run.State
+    : "uncertain"
+
+  const recordStep = (stepNum, stepState, present) => {
+    if (!present) {
+      if (state !== "cancelled") {
+        uncertain++
+        if (!firstUncertainStep && stepNum > 0) {
+          firstUncertainStep = stepNum
+          firstUncertainLabel = "状态未知"
+        }
+      }
+      return
+    }
+    switch (stepState) {
+      case "success":
+        done++
+        break
+      case "failed":
+        failed++
+        if (!firstFailStep && stepNum > 0) {
+          firstFailStep = stepNum
+          firstFailLabel = "失败"
+        }
+        break
+      case "timeout":
+        failed++
+        if (!firstFailStep && stepNum > 0) {
+          firstFailStep = stepNum
+          firstFailLabel = "超时"
+        }
+        break
+      case "blocked":
+        failed++
+        if (!firstFailStep && stepNum > 0) {
+          firstFailStep = stepNum
+          firstFailLabel = "受阻"
+        }
+        break
+      case "cancelled":
+        cancelled++
+        break
+      case "uncertain":
+        uncertain++
+        if (!firstUncertainStep && stepNum > 0) {
+          firstUncertainStep = stepNum
+          firstUncertainLabel = "待核对"
+        }
+        break
+      case "queued":
+      case "running":
+      case "sending":
+        if (state === "cancelled") cancelled++
+        else if (state !== "running") {
+          uncertain++
+          if (!firstUncertainStep && stepNum > 0) {
+            firstUncertainStep = stepNum
+            firstUncertainLabel = "待核对"
+          }
+        }
+        break
+      default:
+        uncertain++
+        if (!firstUncertainStep && stepNum > 0) {
+          firstUncertainStep = stepNum
+          firstUncertainLabel = "状态未知"
+        }
+        break
+    }
+  }
+
+  if (steps.length > 0) {
+    steps.forEach((s, i) => {
+      const has = Object.hasOwn(results, s.Name)
+      recordStep(i + 1, has ? results[s.Name]?.State : "", has)
+    })
+  } else {
+    const keys = Object.keys(results).sort()
+    total = keys.length
+    keys.forEach((k) => recordStep(0, results[k]?.State, true))
+  }
+
+  if (state === "success" && total > 0 && done !== total) {
+    if (uncertain > 0) state = "uncertain"
+    else if (failed > 0) state = "failed"
+    else if (cancelled > 0) state = "cancelled"
+    else state = "uncertain"
+  }
+
+  const stateLabel =
+    state === "success"
+      ? "已完成"
+      : state === "failed"
+        ? "失败"
+        : state === "cancelled"
+          ? "已取消"
+          : state === "running"
+            ? "执行中"
+            : "结果待核对"
+
+  const parts = [`请帮我看一下这次任务的结果：状态 ${stateLabel}`]
+  if (total > 0) {
+    if (state === "success") parts.push(`共 ${done}/${total} 步成功`)
+    else if (state === "failed") {
+      parts.push(`${done}/${total} 步成功`)
+      if (firstFailStep > 0 && firstFailLabel) parts.push(`首个异常：第 ${firstFailStep} 步（${firstFailLabel}）`)
+    } else if (state === "cancelled") {
+      parts.push(`${done}/${total} 步成功，已停止`)
+    } else if (state === "running") {
+      parts.push(`已完成 ${done}/${total} 步`)
+    } else {
+      parts.push(`已确认 ${done}/${total} 步`)
+      if (firstUncertainStep > 0 && firstUncertainLabel)
+        parts.push(`第 ${firstUncertainStep} 步（${firstUncertainLabel}）`)
+      else if (firstFailStep > 0 && firstFailLabel) parts.push(`第 ${firstFailStep} 步（${firstFailLabel}）`)
+      else parts.push("结果尚未确认")
+    }
+  } else if (state === "uncertain") {
+    parts.push("结果尚未确认")
+  }
+  return parts.join("，").slice(0, 240)
+}
 const repeat = (s, title) => newJob(structuredClone(s), title)
 async function action(act, x) {
   let i = Number(x),
@@ -298,16 +435,7 @@ async function action(act, x) {
     case "reuse":
       return repeat(run.Steps, run.Title)
     case "resultChat":
-      return putDraft(
-        (
-          "请帮我看一下这次任务的结果：\n" +
-          run.Title +
-          "\n" +
-          Object.entries(run.Results)
-            .map(([k, v]) => k + " · " + v.State + "\n" + v.Output)
-            .join("\n")
-        ).slice(0, 16000),
-      )
+      return putDraft(buildResultChatDraft(run))
     case "remoteDetail":
       return remoteDetail(x)
     case "remoteResume":
