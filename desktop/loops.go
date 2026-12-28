@@ -48,12 +48,19 @@ func (a *App) queueLoop(r Run, rounds, minutes int, carry bool) (string, error) 
 	}
 	ctx, cancel := context.WithCancel(a.quit)
 	a.loops[l.ID] = cancel
+	a.loopProjects[l.ID] = localProjects(r.Steps)
 	a.wg.Add(1)
 	prevSettings := a.settings().Alias
 	profile, _ := json.Marshal(entries[Project](a, "projects"))
 	go func() {
 		defer a.wg.Done()
-		defer func() { cancel(); a.guard.Lock(); delete(a.loops, l.ID); a.guard.Unlock() }()
+		defer func() {
+			cancel()
+			a.guard.Lock()
+			delete(a.loops, l.ID)
+			delete(a.loopProjects, l.ID)
+			a.guard.Unlock()
+		}()
 		var output string
 		finish := func(state, why string) { l.Next = 0; l.State = state; l.Reason = why; a.save("loops", l.ID, l) }
 		for l.Done < l.Total {

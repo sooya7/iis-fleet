@@ -12,6 +12,11 @@ type Project struct {
 	Edit       bool
 }
 
+type RelinkPreview struct {
+	Name, OldPath, NewPath string
+	OldEdit, NewEdit       bool
+}
+
 func projectPath(raw string) (string, error) {
 	p := filepath.Clean(strings.Trim(strings.TrimSpace(raw), "\""))
 	if !filepath.IsAbs(p) || strings.HasPrefix(p, `\\`) {
@@ -31,24 +36,76 @@ func projectPath(raw string) (string, error) {
 	}
 	return real, nil
 }
+func isSameOrSubdir(target, base string) bool {
+	if base == "" {
+		return false
+	}
+	t := strings.ToLower(filepath.Clean(target))
+	b := strings.ToLower(filepath.Clean(base))
+	return t == b || strings.HasPrefix(t, b+string(os.PathSeparator))
+}
+func (a *App) validateProjectDir(raw string) (string, error) {
+	real, e := projectPath(raw)
+	if e != nil {
+		return "", e
+	}
+	if isSameOrSubdir(real, a.dir) {
+		return "", errors.New("不能将 Fleet 数据目录设为项目")
+	}
+	if realAppDir, err := filepath.EvalSymlinks(a.dir); err == nil && isSameOrSubdir(real, realAppDir) {
+		return "", errors.New("不能将 Fleet 数据目录设为项目")
+	}
+	return real, nil
+}
+func localProjects(steps []Step) map[string]bool {
+	out := map[string]bool{}
+	for _, s := range steps {
+		if s.Node == "local" && s.Project != "" {
+			out[s.Project] = true
+		}
+	}
+	return out
+}
+func stepsUseLocalProject(steps []Step, name string) bool {
+	for _, s := range steps {
+		if s.Node == "local" && s.Project == name {
+			return true
+		}
+	}
+	return false
+}
+
+// projectBusy must be called while holding a.guard.
+func (a *App) projectBusy(name string) bool {
+	for wid := range a.workers {
+		var r Run
+		if !a.load("runs", wid, &r) || stepsUseLocalProject(r.Steps, name) {
+			return true
+		}
+	}
+	for lid := range a.loops {
+		projs, ok := a.loopProjects[lid]
+		if !ok || projs[name] {
+			return true
+		}
+	}
+	return false
+}
 func (a *App) project(p Project, remove bool) error {
 	a.guard.Lock()
 	defer a.guard.Unlock()
-	if len(a.workers) > 0 {
-		return errors.New("请在当前任务结束后修改项目")
-	}
 	if p.Name == "desk" || !nameRE.MatchString(p.Name) {
 		return errors.New("项目代号请用字母或数字开头，可含短横线、下划线和点，保留名 desk 不可用")
+	}
+	if a.projectBusy(p.Name) {
+		return errors.New("该项目有正在运行或已排队待执行的任务，请等待结束或取消后再修改")
 	}
 	if remove {
 		return a.del("projects", p.Name)
 	}
-	real, e := projectPath(p.Path)
+	real, e := a.validateProjectDir(p.Path)
 	if e != nil {
 		return e
-	}
-	if strings.EqualFold(real, a.dir) || strings.HasPrefix(strings.ToLower(real), strings.ToLower(a.dir)+string(os.PathSeparator)) {
-		return errors.New("不能将 Fleet 数据目录设为项目")
 	}
 	for _, row := range entries[Project](a, "projects") {
 		if strings.EqualFold(row.Name, p.Name) && row.Name != p.Name {
@@ -60,6 +117,54 @@ func (a *App) project(p Project, remove bool) error {
 	}
 	p.Path = real
 	return a.save("projects", p.Name, p)
+}
+func (a *App) validateRelinkLocked(p Project) (Project, string, error) {
+	if p.Name == "desk" || !nameRE.MatchString(p.Name) {
+		return Project{}, "", errors.New("项目代号请用字母或数字开头，可含短横线、下划线和点，保留名 desk 不可用")
+	}
+	var existing Project
+	if !a.load("projects", p.Name, &existing) {
+		return Project{}, "", errors.New("项目不存在")
+	}
+	if a.projectBusy(existing.Name) {
+		return Project{}, "", errors.New("该项目有正在运行或已排队待执行的任务，请等待结束或取消后再重新关联目录")
+	}
+	real, e := a.validateProjectDir(p.Path)
+	if e != nil {
+		return Project{}, "", e
+	}
+	return existing, real, nil
+}
+func (a *App) previewRelink(p Project) (RelinkPreview, error) {
+	a.guard.Lock()
+	defer a.guard.Unlock()
+	existing, real, e := a.validateRelinkLocked(p)
+	if e != nil {
+		return RelinkPreview{}, e
+	}
+	return RelinkPreview{
+		Name:    existing.Name,
+		OldPath: existing.Path,
+		NewPath: real,
+		OldEdit: existing.Edit,
+		NewEdit: p.Edit,
+	}, nil
+}
+func (a *App) relinkProject(p Project) error {
+	a.guard.Lock()
+	defer a.guard.Unlock()
+	existing, real, e := a.validateRelinkLocked(p)
+	if e != nil {
+		return e
+	}
+	// Never silently transfer write permission from the previous directory:
+	// always apply the explicit Edit choice (defaulting to false / read-only).
+	updated := Project{
+		Name: existing.Name,
+		Path: real,
+		Edit: p.Edit,
+	}
+	return a.save("projects", existing.Name, updated)
 }
 func (a *App) directory(s Step) (string, error) {
 	if s.Project == "" || s.Project == "desk" {

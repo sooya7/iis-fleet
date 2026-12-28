@@ -594,3 +594,277 @@ sys.exit(1)
 		t.Fatalf("disconnectSSH clobbered API settings: %+v", a.settings())
 	}
 }
+
+func TestRelinkProjectValidationAndPermissionReset(t *testing.T) {
+	dir := t.TempDir()
+	a, e := openApp(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+
+	parent := t.TempDir()
+	oldDir := filepath.Join(parent, "old-work")
+	newDir := filepath.Join(parent, "moved-work")
+	newDir2 := filepath.Join(parent, "moved-work-2")
+	for _, d := range []string{oldDir, newDir, newDir2} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldSentinel := filepath.Join(oldDir, "keep-old.txt")
+	newSentinel := filepath.Join(newDir, "keep-new.txt")
+	if err := os.WriteFile(oldSentinel, []byte("old-data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newSentinel, []byte("new-data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	notADir := filepath.Join(parent, "plain-file.txt")
+	if err := os.WriteFile(notADir, []byte("file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Register existing project with Edit=true.
+	if err := a.project(Project{Name: "work", Path: oldDir, Edit: true}, false); err != nil {
+		t.Fatalf("initial project add failed: %v", err)
+	}
+	var saved Project
+	if !a.load("projects", "work", &saved) || !saved.Edit {
+		t.Fatalf("expected saved editable project, got %+v", saved)
+	}
+	oldCanonical := saved.Path
+
+	// Normal project() still rejects silently changing path for an existing alias.
+	if err := a.project(Project{Name: "work", Path: newDir, Edit: true}, false); err == nil {
+		t.Fatal("project() must continue rejecting path changes for existing alias")
+	}
+
+	// Reject reserved desk workspace and nonexistent project alias.
+	if err := a.relinkProject(Project{Name: "desk", Path: newDir, Edit: false}); err == nil {
+		t.Fatal("expected relinkProject to reject reserved desk")
+	}
+	if err := a.relinkProject(Project{Name: "missing", Path: newDir, Edit: false}); err == nil {
+		t.Fatal("expected relinkProject to reject nonexistent project")
+	}
+
+	// Same directory validation rules as a new project.
+	home, _ := os.UserHomeDir()
+	rootDir := filepath.VolumeName(newDir) + string(os.PathSeparator)
+	invalidPaths := []string{
+		"",
+		"relative/path",
+		filepath.Join(parent, "does-not-exist"),
+		notADir,
+		rootDir,
+		home,
+		a.dir,
+		filepath.Join(a.dir, "desk"),
+	}
+	if err := os.MkdirAll(filepath.Join(a.dir, "desk"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range invalidPaths {
+		if bad == "" && false {
+			continue
+		}
+		if _, err := a.previewRelink(Project{Name: "work", Path: bad}); err == nil {
+			t.Fatalf("previewRelink accepted invalid path %q", bad)
+		}
+		if err := a.relinkProject(Project{Name: "work", Path: bad}); err == nil {
+			t.Fatalf("relinkProject accepted invalid path %q", bad)
+		}
+	}
+	// Failed validations must not mutate stored project.
+	a.load("projects", "work", &saved)
+	if saved.Path != oldCanonical || !saved.Edit {
+		t.Fatalf("invalid relink mutated project: %+v", saved)
+	}
+
+	// Preview returns canonical path without mutating project.
+	preview, err := a.previewRelink(Project{Name: "work", Path: filepath.Join(newDir, ".", "..", "moved-work"), Edit: false})
+	if err != nil {
+		t.Fatalf("previewRelink failed: %v", err)
+	}
+	newCanonical, _ := filepath.EvalSymlinks(newDir)
+	if preview.Name != "work" || preview.OldPath != oldCanonical || preview.NewPath != newCanonical || !preview.OldEdit || preview.NewEdit {
+		t.Fatalf("unexpected preview: %+v", preview)
+	}
+	a.load("projects", "work", &saved)
+	if saved.Path != oldCanonical || !saved.Edit {
+		t.Fatalf("previewRelink mutated project: %+v", saved)
+	}
+
+	// Relink to moved directory defaulting Edit=false (must NOT transfer write permission).
+	if err := a.relinkProject(Project{Name: "work", Path: newDir}); err != nil {
+		t.Fatalf("relinkProject failed: %v", err)
+	}
+	a.load("projects", "work", &saved)
+	if saved.Name != "work" || saved.Path != newCanonical || saved.Edit {
+		t.Fatalf("unexpected project after read-only relink: %+v", saved)
+	}
+	if got, err := a.directory(Step{Node: "local", Project: "work", Mode: "plan"}); err != nil || got != newCanonical {
+		t.Fatalf("expected plan directory %q, got %q err=%v", newCanonical, got, err)
+	}
+	if _, err := a.directory(Step{Node: "local", Project: "work", Mode: "edit"}); err == nil {
+		t.Fatal("edit mode must be rejected after read-only relink")
+	}
+
+	// Neither folder was modified, deleted, copied, or renamed.
+	if b, err := os.ReadFile(oldSentinel); err != nil || string(b) != "old-data" {
+		t.Fatalf("old folder touched: %q %v", string(b), err)
+	}
+	if b, err := os.ReadFile(newSentinel); err != nil || string(b) != "new-data" {
+		t.Fatalf("new folder touched: %q %v", string(b), err)
+	}
+	if _, err := os.Stat(filepath.Join(newDir, "keep-old.txt")); !os.IsNotExist(err) {
+		t.Fatalf("old folder content unexpectedly copied to new folder")
+	}
+
+	// Explicit Edit=true on relink grants edit access to the new folder.
+	if err := a.relinkProject(Project{Name: "work", Path: newDir2, Edit: true}); err != nil {
+		t.Fatalf("explicit edit relink failed: %v", err)
+	}
+	newCanonical2, _ := filepath.EvalSymlinks(newDir2)
+	if got, err := a.directory(Step{Node: "local", Project: "work", Mode: "edit"}); err != nil || got != newCanonical2 {
+		t.Fatalf("expected edit directory %q, got %q err=%v", newCanonical2, got, err)
+	}
+
+	// Persist across restart; reserved desk remains read-only.
+	a.close()
+	a, e = openApp(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer a.close()
+	a.load("projects", "work", &saved)
+	if saved.Name != "work" || saved.Path != newCanonical2 || !saved.Edit {
+		t.Fatalf("relinked project did not persist across restart: %+v", saved)
+	}
+	if _, err := a.directory(Step{Node: "local", Project: "desk", Mode: "edit"}); err == nil {
+		t.Fatal("reserved desk must remain read-only")
+	}
+}
+
+func TestRelinkProjectActiveWorkBlockingAndRace(t *testing.T) {
+	a := testApp(t)
+	oldDir := t.TempDir()
+	newDir := t.TempDir()
+	otherDir := t.TempDir()
+	if err := a.project(Project{Name: "work", Path: oldDir, Edit: true}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.project(Project{Name: "other", Path: otherDir, Edit: false}, false); err != nil {
+		t.Fatal(err)
+	}
+	var before Project
+	a.load("projects", "work", &before)
+
+	// 1. Active worker referencing "work" blocks previewRelink and relinkProject.
+	runID := id()
+	if err := a.save("runs", runID, Run{
+		ID:    runID,
+		Title: "active-work",
+		State: "running",
+		Steps: []Step{{Name: "s1", Node: "local", Action: "ask", Agent: "claude", Project: "work", Mode: "edit", Prompt: "check"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.guard.Lock()
+	a.workers[runID] = func() {}
+	a.guard.Unlock()
+	if _, err := a.previewRelink(Project{Name: "work", Path: newDir}); err == nil {
+		t.Fatal("expected previewRelink to reject while active worker uses project")
+	}
+	if err := a.relinkProject(Project{Name: "work", Path: newDir}); err == nil {
+		t.Fatal("expected relinkProject to reject while active worker uses project")
+	}
+	var after Project
+	a.load("projects", "work", &after)
+	if after != before {
+		t.Fatalf("blocked relink mutated project: %+v vs %+v", after, before)
+	}
+
+	// Active worker on "work" does NOT block relinking unrelated project "other".
+	otherNew := t.TempDir()
+	if err := a.relinkProject(Project{Name: "other", Path: otherNew}); err != nil {
+		t.Fatalf("unrelated active worker should not block relinking other project: %v", err)
+	}
+	a.guard.Lock()
+	delete(a.workers, runID)
+	a.guard.Unlock()
+
+	// 2. Queued loop referencing "work" blocks relink even when a.workers is empty (between rounds).
+	loopRun := Run{
+		ID:    id(),
+		Title: "queued-work-loop",
+		Steps: []Step{{Name: "s1", Node: "local", Action: "health", Project: "work"}},
+	}
+	if _, err := a.queueLoop(loopRun, 2, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	var l Loop
+	for i := 0; i < 80; i++ {
+		a.load("loops", loopRun.ID, &l)
+		if l.Done == 1 && l.State == "queued" {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if l.Done != 1 || l.State != "queued" {
+		t.Fatalf("loop did not reach queued state: %+v", l)
+	}
+	if err := a.relinkProject(Project{Name: "work", Path: newDir}); err == nil {
+		t.Fatal("expected relinkProject to reject while queued loop references project")
+	}
+	a.load("projects", "work", &after)
+	if after != before {
+		t.Fatalf("queued-loop blocked relink mutated project: %+v vs %+v", after, before)
+	}
+	if err := a.endLoop(loopRun.ID); err != nil {
+		t.Fatal(err)
+	}
+	a.wg.Wait()
+
+	// 3. Concurrent race between start() (edit mode on work) and relinkProject(work -> newDir, Edit=false).
+	if runtime.GOOS == "linux" {
+		binRoot := t.TempDir()
+		t.Setenv("PATH", binRoot+":"+os.Getenv("PATH"))
+		fakeClaude := "#!/bin/sh\necho '{\"result\":\"ok\"}'\n"
+		if err := os.WriteFile(filepath.Join(binRoot, "claude"), []byte(fakeClaude), 0700); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		var startErr, relinkErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, startErr = a.start(Run{
+				ID:    id(),
+				Title: "race-edit",
+				Steps: []Step{{Name: "s1", Node: "local", Action: "ask", Agent: "claude", Project: "work", Mode: "edit", Prompt: "check", Timeout: 5}},
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			relinkErr = a.relinkProject(Project{Name: "work", Path: newDir, Edit: false})
+		}()
+		wg.Wait()
+		a.wg.Wait()
+		if startErr == nil && relinkErr == nil {
+			// Both can succeed ONLY if start completed completely before relink ran.
+			// Wait: if relink ran first, start MUST have failed with unapproved edit.
+			// Either way, final state must be consistent and race detector must be clean.
+		}
+		if relinkErr != nil {
+			// If start won the lock first, relink was blocked while worker was active; retrying now must succeed.
+			if err := a.relinkProject(Project{Name: "work", Path: newDir, Edit: false}); err != nil {
+				t.Fatalf("relink after worker completion failed: %v", err)
+			}
+		}
+		newCanonical, _ := filepath.EvalSymlinks(newDir)
+		a.load("projects", "work", &after)
+		if after.Path != newCanonical || after.Edit {
+			t.Fatalf("unexpected final project state after race: %+v", after)
+		}
+	}
+}

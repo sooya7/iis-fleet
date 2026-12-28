@@ -1,7 +1,7 @@
 function projectSection() {
   return `<section class="panel projectList">
- <div class="row spread"><div><h2>本机项目</h2><p>按项目分配目录。新增时仅开放分析，编辑需要单独开启。</p></div>${btn("addProject", "folder-open", "添加项目", "soft")}</div>
- ${state.projects.map((p) => `<div class="agentRow"><div class="push"><b>${esc(p.Name)}</b><small>${esc(p.Path)}</small></div>${badge(p.Edit ? "允许编辑" : "分析模式")}${btn("editProject", "settings-2", "", "icon", p.Name, "调整权限") + btn("dropProject", "trash-2", "", "icon", p.Name, "移除目录关联")}</div>`).join("")}
+ <div class="row spread"><div><h2>本机项目</h2><p>按项目分配目录。新增或重新关联目录时默认仅开放分析，编辑需要单独开启。</p></div>${btn("addProject", "folder-open", "添加项目", "soft")}</div>
+ ${state.projects.map((p) => `<div class="agentRow" data-project="${esc(p.Name)}"><div class="push"><b>${esc(p.Name)}</b><small>${esc(p.Path)}</small></div>${badge(p.Edit ? "允许编辑" : "分析模式")}${btn("relinkProject", "folder-open", "", "icon", p.Name, "重新关联目录") + btn("editProject", "settings-2", "", "icon", p.Name, "调整权限") + btn("dropProject", "trash-2", "", "icon", p.Name, "移除目录关联")}</div>`).join("")}
  </section>`
 }
 const capabilityLabel = {
@@ -41,8 +41,24 @@ function projectModal(name) {
     btn("close", "", "取消", "soft") + btn("saveProject", "check", "保存", "primary"),
   )
 }
+function relinkModal(name) {
+  let row = state.projects.find((p) => p.Name === name)
+  if (!row) return
+  modal(
+    "重新关联目录 · " + row.Name,
+    `<div class="projectForm">
+ ${field("ProjectName", "代号", row.Name, "readonly", "保留原代号，已有流程模板和任务记录仍指向此项目。")}
+ ${field("OldPath", "当前目录", row.Path, "readonly")}
+ ${field("Path", "新项目目录", "", 'placeholder="选择新目录或粘贴绝对路径"')}
+ ${btn("browse", "folder-open", "选择文件夹", "soft")}
+ ${toggle("Edit", "允许在新目录中选择编辑模式", false, "重新关联到新目录时默认重置为分析模式（只读），不会沿用原目录的编辑权限。仅对信任的目录明确开启。")}
+ <p>不会移动、重命名、复制或修改原目录与新目录中的任何文件。</p></div>`,
+    btn("close", "", "取消", "soft") + btn("reviewRelink", "arrow-right", "下一步", "primary"),
+  )
+}
 async function projectAction(act, x) {
   if (act === "addProject" || act === "editProject") return projectModal(x)
+  if (act === "relinkProject") return relinkModal(x)
   if (act === "browse") {
     let v = await api("browse")
     if (v && $("#dialog [name=Path]")) $("#dialog [name=Path]").value = v
@@ -59,6 +75,33 @@ async function projectAction(act, x) {
       "移除",
       true,
     )
+  if (act === "reviewRelink") {
+    const val = (k) => $("#dialog [name=" + k + "]")
+    const p = {
+      Name: val("ProjectName").value.trim(),
+      Path: val("Path").value.trim(),
+      Edit: val("Edit").checked,
+    }
+    const preview = await api("previewRelink", { Project: p })
+    return confirmIt(
+      "确认重新关联 · " + preview.Name,
+      `<div class="review">
+ <b>代号 · ${esc(preview.Name)}</b>
+ <small>原目录：${esc(preview.OldPath)}</small>
+ <small>新目录：${esc(preview.NewPath)}</small>
+ <small>新目录权限：${preview.NewEdit ? "允许编辑（已明确开启）" : "分析模式（只读）"}${preview.OldEdit && !preview.NewEdit ? " · 已重置原目录编辑权限" : ""}</small>
+</div>
+<p>保留原代号，已有流程模板和任务记录无需重建。不会移动、重命名、复制或修改原目录与新目录中的任何文件。</p>`,
+      async () => {
+        await api("relinkProject", {
+          Project: { Name: preview.Name, Path: preview.NewPath, Edit: preview.NewEdit },
+        })
+        await updated()
+        toast("项目目录已重新关联")
+      },
+      "确认关联",
+    )
+  }
   if (act === "saveProject") {
     const val = (k) => $("#dialog [name=" + k + "]")
     const p = {

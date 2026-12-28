@@ -60,6 +60,10 @@ func (a *App) api(ctx context.Context, op string, q input) (any, error) {
 	switch op {
 	case "project":
 		return true, a.project(q.Project, q.Remove)
+	case "previewRelink":
+		return a.previewRelink(q.Project)
+	case "relinkProject":
+		return true, a.relinkProject(q.Project)
 	case "browse":
 		return browse()
 	case "diagnose":

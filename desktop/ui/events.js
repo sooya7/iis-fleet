@@ -37,7 +37,7 @@ async function action(act, x) {
     memo = state.memory.find((v) => v.ID === x),
     run = state.runs.find((v) => v.ID === x),
     temp = state.templates.find((v) => v.ID === x)
-  if (["addProject", "editProject", "dropProject", "browse", "saveProject"].includes(act))
+  if (["addProject", "editProject", "relinkProject", "reviewRelink", "dropProject", "browse", "saveProject"].includes(act))
     return projectAction(act, x)
   switch (act) {
     case "go":

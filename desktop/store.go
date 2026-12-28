@@ -34,9 +34,10 @@ type App struct {
 	chat        context.CancelFunc
 	chatTimeout time.Duration
 
-	workers map[string]context.CancelFunc
-	loops   map[string]context.CancelFunc
-	local   sync.Mutex
+	workers      map[string]context.CancelFunc
+	loops        map[string]context.CancelFunc
+	loopProjects map[string]map[string]bool
+	local        sync.Mutex
 	syncer  sync.Mutex
 	quit    context.Context
 	stop    context.CancelFunc
@@ -60,7 +61,7 @@ func openApp(dir string) (*App, error) {
 		return nil, e
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &App{db: db, dir: dir, token: id() + id(), loops: map[string]context.CancelFunc{}, workers: map[string]context.CancelFunc{}, quit: ctx, stop: cancel}
+	a := &App{db: db, dir: dir, token: id() + id(), loops: map[string]context.CancelFunc{}, loopProjects: map[string]map[string]bool{}, workers: map[string]context.CancelFunc{}, quit: ctx, stop: cancel}
 	e = db.Update(func(t *bolt.Tx) error {
 		for _, name := range []string{"config", "messages", "memory", "runs", "templates", "projects", "loops"} {
 			if _, e := t.CreateBucketIfNotExists([]byte(name)); e != nil {
