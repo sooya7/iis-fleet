@@ -215,11 +215,18 @@ function importProposal(p) {
       if (typeof s.Project !== "string") {
         throw Error(`步骤 ${name} 的项目字段格式不正确`)
       }
-      const projects = Array.isArray(nodeInfo?.projects) ? nodeInfo.projects : []
-      if (!projects.includes(s.Project)) {
-        throw Error(`步骤 ${name} 指定的项目「${s.Project}」在节点 ${node} 中未登记或不可用`)
+      if (action !== "ask") {
+        if (s.Project !== "desk") {
+          const opLabel = action === "health" ? "节点状态检查（health）" : "CLI 版本检查（version）"
+          throw Error(`步骤 ${name} 的${opLabel}为节点级操作，不支持指定项目「${s.Project}」（请省略 Project 或改用 ask 提问步骤）`)
+        }
+      } else {
+        const projects = Array.isArray(nodeInfo?.projects) ? nodeInfo.projects : []
+        if (!projects.includes(s.Project)) {
+          throw Error(`步骤 ${name} 指定的项目「${s.Project}」在节点 ${node} 中未登记或不可用`)
+        }
+        project = s.Project
       }
-      project = s.Project
     }
     if (s.Mode !== undefined && s.Mode !== null && s.Mode !== "" && s.Mode !== "plan") {
       throw Error(`步骤 ${name} 不能申请编辑权限或无效执行模式，草案仅支持只读计划模式`)

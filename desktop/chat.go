@@ -230,7 +230,7 @@ func (a *App) context(s Settings, prompt string) []Turn {
 		}
 	}
 	if s.ShareStatus {
-		system += "\n" + summary(a) + "\n仅当明确要求派活时，可在答案末尾提出需用户审阅的流程。格式为一个以 fleet 标记的 Markdown 代码块，内容为 JSON 数组，示例 [{\"Name\":\"s1\",\"Node\":\"local\",\"Action\":\"health\"}]。提问任务 Action 为 ask，Agent 为 agy、claude、codex、opencode 中已安装且用户指定者，Prompt 为原指令。若用户明确指定项目代号、模型名或超时秒数（1-14400），可按原样填写可选字段 Project、Model、Timeout；未指定则省略。Name 使用 s1、s2，Include 为需接收结果的上游步骤名数组，After 为只等待完成的上游步骤名数组。草案始终为只读计划模式，不要填写或申请编辑模式。"
+		system += "\n" + summary(a) + "\n仅当明确要求派活时，可在答案末尾提出需用户审阅的流程。格式为一个以 fleet 标记的 Markdown 代码块，内容为 JSON 数组，示例 [{\"Name\":\"s1\",\"Node\":\"local\",\"Action\":\"health\"}]。提问任务 Action 为 ask，Agent 为 agy、claude、codex、opencode 中已安装且用户指定者，Prompt 为原指令。可选字段范围：Project（项目代号）、Model（模型名）和 Include（需接收结果的上游步骤名数组）仅用于 ask 步骤，health 和 version 为节点级操作，请勿填写 Project、Model 或 Include；Timeout（1-14400 整数秒）与 After（只等待完成的上游步骤名数组）可用于所有步骤；未明确指定的字段请省略。Name 使用 s1、s2。草案始终为只读计划模式，不要填写或申请编辑模式。"
 	}
 	out := []Turn{{"system", system}}
 	var back []Turn

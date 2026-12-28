@@ -40,7 +40,7 @@ func TestProposalContextShareStatusAndNoUpstreamLeak(t *testing.T) {
 	s.ShareStatus = true
 	turnsOn := a.context(s, "请帮我检查 my-local-repo")
 	sysOn := turnsOn[0].Content
-	for _, want := range []string{"Project", "Model", "Timeout", "只读计划模式"} {
+	for _, want := range []string{"Project", "Model", "Timeout", "仅用于 ask", "health 和 version 为节点级操作", "只读计划模式"} {
 		if !strings.Contains(sysOn, want) {
 			t.Fatalf("ShareStatus=true system prompt missing %q: %s", want, sysOn)
 		}

@@ -75,6 +75,16 @@ class Mock(http.server.BaseHTTPRequestHandler):
             'PROPOSAL_UNKNOWN_NODE': '```fleet\n'+json.dumps([
                 {'Name':'s1','Node':'ghost-node','Action':'health','Timeout':30}
             ],ensure_ascii=False)+'\n```',
+            'PROPOSAL_VERSION_PROJ': '```fleet\n'+json.dumps([
+                {'Name':'s1','Node':'local','Action':'version','Agent':'claude','Project':'draft-proj','Timeout':30}
+            ],ensure_ascii=False)+'\n```',
+            'PROPOSAL_HEALTH_PROJ': '```fleet\n'+json.dumps([
+                {'Name':'s1','Node':'local','Action':'health','Project':'draft-proj','Timeout':30}
+            ],ensure_ascii=False)+'\n```',
+            'PROPOSAL_NODE_SCOPED_VALID': '```fleet\n'+json.dumps([
+                {'Name':'s1','Node':'local','Action':'version','Agent':'claude','Timeout':35},
+                {'Name':'s2','Node':'local','Action':'health','Project':'desk','After':['s1'],'Timeout':25}
+            ],ensure_ascii=False)+'\n```',
             'PROPOSAL_LEGACY_MIN': '```fleet\n'+json.dumps([
                 {'Name':'s1','Node':'local','Action':'ask','Agent':'claude','Prompt':'旧草案检查'}
             ],ensure_ascii=False)+'\n```',
@@ -858,19 +868,40 @@ sys.exit(1)
             assert runs_after_confirm==runs_before_draft+1
             go('chat')
             invalid_cases=[
-                ('PROPOSAL_UNKNOWN_PROJ', 'nonexistent-proj'),
-                ('PROPOSAL_EDIT_MODE', '编辑权限'),
-                ('PROPOSAL_BAD_TIMEOUT', '超时'),
-                ('PROPOSAL_DUP_STEP', '重复'),
-                ('PROPOSAL_FWD_DEP', '前面的步骤'),
-                ('PROPOSAL_UNKNOWN_NODE', 'ghost-node'),
+                ('PROPOSAL_UNKNOWN_PROJ', ('nonexistent-proj',)),
+                ('PROPOSAL_EDIT_MODE', ('编辑权限',)),
+                ('PROPOSAL_BAD_TIMEOUT', ('超时',)),
+                ('PROPOSAL_DUP_STEP', ('重复',)),
+                ('PROPOSAL_FWD_DEP', ('前面的步骤',)),
+                ('PROPOSAL_UNKNOWN_NODE', ('ghost-node',)),
+                ('PROPOSAL_VERSION_PROJ', ('version', '节点级操作', 'draft-proj')),
+                ('PROPOSAL_HEALTH_PROJ', ('health', '节点级操作', 'draft-proj')),
             ]
-            for trigger, expected_err in invalid_cases:
+            trace_before_invalid=len(claude_trace.read_text(encoding='utf-8').splitlines()) if claude_trace.exists() else 0
+            for trigger, expected_errs in invalid_cases:
                 chat(trigger)
                 p.locator('[data-act="proposal"]').last.click()
-                expect(p.locator('#toast')).to_contain_text(expected_err)
-                # Must remain on chat tab (never imported into builder)
+                for expected_err in expected_errs:
+                    expect(p.locator('#toast')).to_contain_text(expected_err)
+                # Must remain on chat tab (never imported into builder or silently reset to desk)
                 expect(p.locator('#prompt')).to_be_visible()
+            assert (len(claude_trace.read_text(encoding='utf-8').splitlines()) if claude_trace.exists() else 0)==trace_before_invalid
+            # 2b. Valid node-scoped version (Project omitted) + health (explicit default desk) import cleanly without executing
+            chat('PROPOSAL_NODE_SCOPED_VALID')
+            p.locator('[data-act="proposal"]').last.click()
+            expect(p.locator('.step')).to_have_count(2)
+            expect(p.locator('[data-step="0"] [name=Action]')).to_have_value('version')
+            expect(p.locator('[data-step="0"] [name=Agent]')).to_have_value('claude')
+            expect(p.locator('[data-step="0"] [name=Timeout]')).to_have_value('35')
+            expect(p.locator('[data-step="1"] [name=Action]')).to_have_value('health')
+            expect(p.locator('[data-step="1"] [name=Timeout]')).to_have_value('25')
+            expect(p.locator('[data-step="1"] [name=dep0]')).to_have_value('after')
+            click('review')
+            expect(p.locator('#dialog')).to_contain_text('CLI 版本 · 35 秒')
+            expect(p.locator('#dialog')).to_contain_text('节点状态 · 25 秒')
+            click('close')
+            expect(p.locator('#dialog')).not_to_be_visible()
+            go('chat')
             # 3. Legacy minimal proposal (no Project/Model/Timeout/Mode) still works with defaults
             chat('PROPOSAL_LEGACY_MIN')
             p.locator('[data-act="proposal"]').last.click()
