@@ -391,10 +391,13 @@ func TestRunBriefAvoidsAutoDerivedPromptTitles(t *testing.T) {
 		t.Fatalf("unexpected sanitized loop brief: %+v", msgs[1].Brief)
 	}
 
-	// Outbound ShareStatus summary must also avoid repeating prompt-derived titles.
+	// Outbound ShareStatus summary and /任务 chat shortcut must also avoid repeating prompt-derived titles.
 	sum := summary(a)
 	if strings.Contains(sum, "PRIVATE_PROMPT_SECRET_4491") {
 		t.Fatalf("summary() leaked prompt-derived run title: %q", sum)
+	}
+	if taskReply, ok := a.direct("/任务"); !ok || strings.Contains(taskReply, "PRIVATE_PROMPT_SECRET_4491") {
+		t.Fatalf("/任务 direct command leaked prompt-derived run title (ok=%v): %q", ok, taskReply)
 	}
 }
 
