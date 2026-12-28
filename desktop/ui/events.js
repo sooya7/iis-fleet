@@ -166,6 +166,147 @@ function buildResultChatDraft(run) {
   }
   return parts.join("，").slice(0, 240)
 }
+const PROPOSAL_STEP_RE = /^s[1-9][0-9]?$/
+const PROPOSAL_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9_./:#-]{0,120}$/
+
+function importProposal(p) {
+  if (!Array.isArray(p) || !p.length || p.length > 64) {
+    throw Error("草案格式不正确：需要包含 1 到 64 个步骤")
+  }
+  const seen = new Set()
+  const steps = []
+  for (let i = 0; i < p.length; i++) {
+    const s = p[i]
+    if (!s || typeof s !== "object" || Array.isArray(s)) {
+      throw Error(`第 ${i + 1} 步格式不正确`)
+    }
+    const name = s.Name
+    if (typeof name !== "string" || !PROPOSAL_STEP_RE.test(name)) {
+      throw Error(`第 ${i + 1} 步名称不规范（需使用 s1、s2 等）`)
+    }
+    if (seen.has(name)) {
+      throw Error(`步骤 ${name} 名称重复，请修改后再查看`)
+    }
+    const node = s.Node
+    if (typeof node !== "string" || !node || !Object.hasOwn(state.nodes, node)) {
+      throw Error(`步骤 ${name} 指向未知或未连接的节点「${String(node ?? "")}」`)
+    }
+    const nodeInfo = state.nodes[node]
+    const rawAction = s.Action === undefined || s.Action === null || s.Action === "" ? "ask" : s.Action
+    if (typeof rawAction !== "string" || !["ask", "health", "version"].includes(rawAction)) {
+      throw Error(`步骤 ${name} 的操作类型「${String(rawAction)}」不受支持`)
+    }
+    const action = rawAction
+    let agent = ""
+    if (action === "health") {
+      if (s.Agent !== undefined && s.Agent !== null && typeof s.Agent !== "string") {
+        throw Error(`步骤 ${name} 的 Agent 字段格式不正确`)
+      }
+      agent = ""
+    } else {
+      const avail = activeModels(nodeInfo).filter((a) => action !== "version" || !a.startsWith("local."))
+      if (typeof s.Agent !== "string" || !s.Agent || !avail.includes(s.Agent)) {
+        throw Error(`步骤 ${name} 指定的 Agent「${String(s.Agent ?? "")}」在节点 ${node} 中不可用`)
+      }
+      agent = s.Agent
+    }
+    let project = "desk"
+    if (s.Project !== undefined && s.Project !== null && s.Project !== "") {
+      if (typeof s.Project !== "string") {
+        throw Error(`步骤 ${name} 的项目字段格式不正确`)
+      }
+      if (action !== "ask") {
+        if (s.Project !== "desk") {
+          const opLabel = action === "health" ? "节点状态检查（health）" : "CLI 版本检查（version）"
+          throw Error(`步骤 ${name} 的${opLabel}为节点级操作，不支持指定项目「${s.Project}」（请省略 Project 或改用 ask 提问步骤）`)
+        }
+      } else {
+        const projects = Array.isArray(nodeInfo?.projects) ? nodeInfo.projects : []
+        if (!projects.includes(s.Project)) {
+          throw Error(`步骤 ${name} 指定的项目「${s.Project}」在节点 ${node} 中未登记或不可用`)
+        }
+        project = s.Project
+      }
+    }
+    if (s.Mode !== undefined && s.Mode !== null && s.Mode !== "" && s.Mode !== "plan") {
+      throw Error(`步骤 ${name} 不能申请编辑权限或无效执行模式，草案仅支持只读计划模式`)
+    }
+    let model = ""
+    if (s.Model !== undefined && s.Model !== null && s.Model !== "") {
+      if (typeof s.Model !== "string") {
+        throw Error(`步骤 ${name} 的模型字段格式不正确`)
+      }
+      if (action !== "ask" || agent.startsWith("local.")) {
+        throw Error(`步骤 ${name} 当前操作或适配器不支持指定模型`)
+      }
+      if (!PROPOSAL_MODEL_RE.test(s.Model)) {
+        throw Error(`步骤 ${name} 的模型名称「${s.Model}」格式不正确`)
+      }
+      model = s.Model
+    }
+    let timeout = 900
+    if (s.Timeout !== undefined && s.Timeout !== null) {
+      if (typeof s.Timeout !== "number" || !Number.isInteger(s.Timeout) || s.Timeout < 1 || s.Timeout > 14400) {
+        throw Error(`步骤 ${name} 的超时时间无效（需为 1 到 14400 之间的整数秒）`)
+      }
+      timeout = s.Timeout
+    }
+    let prompt = ""
+    if (action === "ask") {
+      if (
+        typeof s.Prompt !== "string" ||
+        !s.Prompt.trim() ||
+        [...s.Prompt].length > 32768 ||
+        s.Prompt.trim().startsWith("/")
+      ) {
+        throw Error(`步骤 ${name} 的任务指令为空、超长或以斜杠开头`)
+      }
+      prompt = s.Prompt
+    } else if (s.Prompt !== undefined && s.Prompt !== null && typeof s.Prompt !== "string") {
+      throw Error(`步骤 ${name} 的指令字段格式不正确`)
+    }
+    const parseDeps = (fieldName, label) => {
+      const raw = s[fieldName]
+      if (raw === undefined || raw === null) return []
+      if (!Array.isArray(raw)) {
+        throw Error(`步骤 ${name} 的${label}（${fieldName}）格式不正确`)
+      }
+      if (fieldName === "Include" && action !== "ask" && raw.length > 0) {
+        throw Error(`步骤 ${name} 仅提问步骤可以传入上游结果（Include）`)
+      }
+      const out = []
+      for (const dep of raw) {
+        if (typeof dep !== "string" || !dep) {
+          throw Error(`步骤 ${name} 的${label}（${fieldName}）包含无效项`)
+        }
+        if (dep === name) {
+          throw Error(`步骤 ${name} 不能依赖自身`)
+        }
+        if (!seen.has(dep)) {
+          throw Error(`步骤 ${name} 的${label}（${fieldName}）「${dep}」必须指向前面的步骤`)
+        }
+        if (!out.includes(dep)) out.push(dep)
+      }
+      return out
+    }
+    const includeDeps = parseDeps("Include", "结果依赖")
+    const afterDeps = parseDeps("After", "等待依赖").filter((dep) => !includeDeps.includes(dep))
+    seen.add(name)
+    steps.push({
+      ...nextStep(node, agent, action, prompt),
+      Name: name,
+      Agent: agent,
+      Project: project,
+      Model: model,
+      Mode: "plan",
+      Timeout: timeout,
+      Prompt: prompt,
+      After: afterDeps,
+      Include: includeDeps,
+    })
+  }
+  return steps
+}
 const repeat = (s, title) => newJob(structuredClone(s), title)
 async function action(act, x) {
   let i = Number(x),
@@ -241,26 +382,7 @@ async function action(act, x) {
         true,
       )
     case "proposal": {
-      const p = proposal(m.Text)
-      if (
-        !p ||
-        !p.every(
-          (s) =>
-            s &&
-            typeof s.Node === "string" &&
-            /^s[1-9][0-9]?$/.test(s.Name) &&
-            Object.hasOwn(state.nodes, s.Node) &&
-            ["ask", "health", "version"].includes(s.Action || "ask") &&
-            (s.Action === "health" || activeModels(state.nodes[s.Node]).includes(s.Agent)),
-        )
-      )
-        throw Error("草案包含未连接的节点")
-      const steps = p.map((s) => ({
-        ...nextStep(s.Node, String(s.Agent || ""), String(s.Action || "ask"), String(s.Prompt || "")),
-        Name: s.Name,
-        After: Array.isArray(s.After) ? s.After : [],
-        Include: Array.isArray(s.Include) ? s.Include : [],
-      }))
+      const steps = importProposal(proposal(m?.Text || ""))
       newJob(steps, "聊天草案")
       reindex()
       return render()

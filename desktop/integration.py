@@ -42,11 +42,62 @@ class Mock(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b'{"data":[{"id":"fleet-test"}]}')
     def do_POST(self):
         assert self.path=='/v1/chat/completions'
-        calls.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+        payload=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        calls.append(payload)
+        last_user=''
+        for m in reversed(payload.get('messages') or []):
+            if m.get('role')=='user':
+                last_user=m.get('content','')
+                break
+        proposal_replies={
+            'PROPOSAL_MULTI_VALID': '这是为你整理的只读检查草案：\n\n```fleet\n'+json.dumps([
+                {'Name':'s1','Node':'local','Action':'ask','Agent':'claude','Project':'draft-proj','Model':'claude-sonnet-4-5','Timeout':120,'Prompt':'检查 draft-proj 改动'},
+                {'Name':'s2','Node':'local','Action':'health','After':['s1'],'Timeout':45},
+                {'Name':'s3','Node':'local','Action':'ask','Agent':'claude','Project':'draft-proj','Model':'claude-haiku-4-5','Timeout':90,'Include':['s1'],'After':['s2'],'Prompt':'根据上一步结果汇总'}
+            ],ensure_ascii=False)+'\n```',
+            'PROPOSAL_UNKNOWN_PROJ': '```fleet\n'+json.dumps([
+                {'Name':'s1','Node':'local','Action':'ask','Agent':'claude','Project':'nonexistent-proj','Timeout':60,'Prompt':'检查未知项目'}
+            ],ensure_ascii=False)+'\n```',
+            'PROPOSAL_EDIT_MODE': '```fleet\n'+json.dumps([
+                {'Name':'s1','Node':'local','Action':'ask','Agent':'claude','Project':'draft-proj','Mode':'edit','Timeout':60,'Prompt':'尝试编辑'}
+            ],ensure_ascii=False)+'\n```',
+            'PROPOSAL_BAD_TIMEOUT': '```fleet\n'+json.dumps([
+                {'Name':'s1','Node':'local','Action':'ask','Agent':'claude','Project':'draft-proj','Timeout':0,'Prompt':'非法超时'}
+            ],ensure_ascii=False)+'\n```',
+            'PROPOSAL_DUP_STEP': '```fleet\n'+json.dumps([
+                {'Name':'s1','Node':'local','Action':'health','Timeout':30},
+                {'Name':'s1','Node':'local','Action':'health','Timeout':30}
+            ],ensure_ascii=False)+'\n```',
+            'PROPOSAL_FWD_DEP': '```fleet\n'+json.dumps([
+                {'Name':'s1','Node':'local','Action':'health','After':['s2'],'Timeout':30},
+                {'Name':'s2','Node':'local','Action':'health','Timeout':30}
+            ],ensure_ascii=False)+'\n```',
+            'PROPOSAL_UNKNOWN_NODE': '```fleet\n'+json.dumps([
+                {'Name':'s1','Node':'ghost-node','Action':'health','Timeout':30}
+            ],ensure_ascii=False)+'\n```',
+            'PROPOSAL_VERSION_PROJ': '```fleet\n'+json.dumps([
+                {'Name':'s1','Node':'local','Action':'version','Agent':'claude','Project':'draft-proj','Timeout':30}
+            ],ensure_ascii=False)+'\n```',
+            'PROPOSAL_HEALTH_PROJ': '```fleet\n'+json.dumps([
+                {'Name':'s1','Node':'local','Action':'health','Project':'draft-proj','Timeout':30}
+            ],ensure_ascii=False)+'\n```',
+            'PROPOSAL_NODE_SCOPED_VALID': '```fleet\n'+json.dumps([
+                {'Name':'s1','Node':'local','Action':'version','Agent':'claude','Timeout':35},
+                {'Name':'s2','Node':'local','Action':'health','Project':'desk','After':['s1'],'Timeout':25}
+            ],ensure_ascii=False)+'\n```',
+            'PROPOSAL_LEGACY_MIN': '```fleet\n'+json.dumps([
+                {'Name':'s1','Node':'local','Action':'ask','Agent':'claude','Prompt':'旧草案检查'}
+            ],ensure_ascii=False)+'\n```',
+        }
+        chunks=['**收到**','，已按要求回复。','<img src=x onerror=alert(1)>']
+        for key,reply in proposal_replies.items():
+            if key in last_user:
+                chunks=[reply]
+                break
         self.send_response(200)
         self.send_header('Content-Type','text/event-stream')
         self.end_headers()
-        for msg in ['**收到**','，已按要求回复。','<img src=x onerror=alert(1)>']:
+        for msg in chunks:
             self.wfile.write(('data: '+json.dumps(dict(choices=[dict(delta=dict(content=msg))]))+'\n\n').encode())
             self.wfile.flush()
         self.wfile.write(b'data: [DONE]\n\n')
@@ -77,7 +128,12 @@ import json, os, pathlib, sys, time
 if "--version" in sys.argv:
     print("test-version")
     sys.exit(0)
-raw = sys.stdin.read().strip()
+prompt = sys.stdin.read()
+trace = os.environ.get("CLAUDE_TRACE")
+if trace:
+    with open(trace, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"cwd": os.getcwd(), "argv": sys.argv[1:], "prompt": prompt}) + chr(10))
+raw = prompt.strip()
 key = raw.split()[0] if raw else ""
 if key in ("UI_PHASED", "UI_QUIET", "UI_ISO_A", "UI_ISO_B", "UI_CANCEL"):
     sig_dir = pathlib.Path(os.environ["FLEET_UI_SIG_DIR"])
@@ -185,7 +241,8 @@ if alias == "mock-ctrl":
 sys.exit(1)
 """)
         fake_ssh.chmod(0o700)
-        env=dict(os.environ,FLEET_TEST_DIR=tmp,FLEET_UI_SIG_DIR=str(sig_dir),PATH=str(bin_dir)+":"+os.environ['PATH'])
+        claude_trace=Path(tmp)/"claude-trace.jsonl"
+        env=dict(os.environ,FLEET_TEST_DIR=tmp,CLAUDE_TRACE=str(claude_trace),FLEET_UI_SIG_DIR=str(sig_dir),PATH=str(bin_dir)+":"+os.environ['PATH'])
         def boot():
             nonlocal p,proc,current_url
             proc=subprocess.Popen([os.environ.get('FLEET_DEV','/tmp/fleet-dev')],env=env,stdout=subprocess.PIPE,text=True)
@@ -870,6 +927,160 @@ sys.exit(1)
             (orig_dir/'old-marker.txt').unlink();orig_dir.rmdir()
             (moved_dir/'new-marker.txt').unlink();moved_dir.rmdir()
             stale_b_dir.rmdir();fresh_c_dir.rmdir()
+            # End-to-end chat proposal draft import: Project/Model/Timeout/After/Include preservation,
+            # read-only enforcement, cancel-without-execution, confirm-with-exact-fields,
+            # invalid draft rejections, and legacy draft compatibility.
+            draft_proj_dir=Path(tmp).parent/('draft-proj-'+Path(tmp).name)
+            draft_proj_dir.mkdir()
+            draft_proj_real=str(draft_proj_dir.resolve())
+            go('hosts');click('addProject')
+            p.locator('[name=ProjectName]').fill('draft-proj')
+            p.locator('[name=Path]').fill(draft_proj_real)
+            # Mark project editable to verify chat drafts STILL stay read-only and reject edit requests
+            p.locator('#dialog [name=Edit]').check()
+            click('saveProject')
+            expect(p.locator('.projectList')).to_contain_text('draft-proj')
+            # Enable ShareStatus so chat receives schema guidance without leaking local project list upstream
+            go('settings')
+            p.locator('[name=ShareStatus]').check()
+            click('saveSettings')
+            expect(p.locator('#toast')).to_contain_text('偏好设置已保存')
+            go('runs')
+            runs_before_draft=p.locator('#runRows .runRow').count()
+            trace_before_draft=len(claude_trace.read_text(encoding='utf-8').splitlines()) if claude_trace.exists() else 0
+            # 1. Valid multi-step proposal with explicit Project, Model, Timeout, After, Include
+            go('chat')
+            calls_before_proposal=len(calls)
+            chat('PROPOSAL_MULTI_VALID 请在 draft-proj 用 claude-sonnet-4-5 检查，120秒超时，再汇总')
+            assert len(calls)==calls_before_proposal+1
+            sys_prompt_sent=calls[-1]['messages'][0]['content']
+            assert 'draft-proj' not in sys_prompt_sent, 'upstream system prompt leaked local project alias'
+            assert draft_proj_real not in sys_prompt_sent, 'upstream system prompt leaked local project path'
+            # Proposal generation must not create runs or invoke CLI
+            go('runs')
+            assert p.locator('#runRows .runRow').count()==runs_before_draft
+            trace_now=len(claude_trace.read_text(encoding='utf-8').splitlines()) if claude_trace.exists() else 0
+            assert trace_now==trace_before_draft
+            # Open proposal in builder and verify all fields faithfully preserved (no silent fallback to desk/900/empty)
+            go('chat')
+            p.locator('[data-act="proposal"]').last.click()
+            expect(p.locator('.step')).to_have_count(3)
+            expect(p.locator('[data-step="0"] [name=Node]')).to_have_value('local')
+            expect(p.locator('[data-step="0"] [name=Agent]')).to_have_value('claude')
+            expect(p.locator('[data-step="0"] [name=Project]')).to_have_value('draft-proj')
+            expect(p.locator('[data-step="0"] [name=Model]')).to_have_value('claude-sonnet-4-5')
+            expect(p.locator('[data-step="0"] [name=Mode]')).to_have_value('plan')
+            expect(p.locator('[data-step="0"] [name=Timeout]')).to_have_value('120')
+            expect(p.locator('[data-step="1"] [name=Action]')).to_have_value('health')
+            expect(p.locator('[data-step="1"] [name=Timeout]')).to_have_value('45')
+            expect(p.locator('[data-step="1"] [name=dep0]')).to_have_value('after')
+            expect(p.locator('[data-step="2"] [name=Project]')).to_have_value('draft-proj')
+            expect(p.locator('[data-step="2"] [name=Model]')).to_have_value('claude-haiku-4-5')
+            expect(p.locator('[data-step="2"] [name=Mode]')).to_have_value('plan')
+            expect(p.locator('[data-step="2"] [name=Timeout]')).to_have_value('90')
+            expect(p.locator('[data-step="2"] [name=dep0]')).to_have_value('include')
+            expect(p.locator('[data-step="2"] [name=dep1]')).to_have_value('after')
+            if os.environ.get('FLEET_SCREENSHOT_DIR'):
+                Path(os.environ['FLEET_SCREENSHOT_DIR']).mkdir(parents=True,exist_ok=True)
+                p.screenshot(path=str(Path(os.environ['FLEET_SCREENSHOT_DIR'])/'proposal-builder-fields.png'))
+            # Review -> Cancel must NOT execute or create any run
+            click('review')
+            expect(p.locator('#dialog')).to_contain_text('draft-proj')
+            expect(p.locator('#dialog')).to_contain_text(draft_proj_real)
+            expect(p.locator('#dialog')).to_contain_text('claude-sonnet-4-5')
+            expect(p.locator('#dialog')).to_contain_text('120 秒')
+            expect(p.locator('#dialog')).to_contain_text('计划模式')
+            expect(p.locator('#dialog')).to_contain_text('等待 s1')
+            expect(p.locator('#dialog')).to_contain_text('传入 s1 的文本结果')
+            if os.environ.get('FLEET_SCREENSHOT_DIR'):
+                p.screenshot(path=str(Path(os.environ['FLEET_SCREENSHOT_DIR'])/'proposal-review-modal.png'))
+            click('close')
+            expect(p.locator('#dialog')).not_to_be_visible()
+            assert (len(claude_trace.read_text(encoding='utf-8').splitlines()) if claude_trace.exists() else 0)==trace_before_draft
+            go('runs')
+            assert p.locator('#runRows .runRow').count()==runs_before_draft
+            # Return to build tab -> Review -> Confirm -> verify local CLI receives exact Project cwd, Model, plan mode, Include
+            go('build')
+            click('review');click('confirm')
+            expect(p.locator('#dialog')).to_contain_text('已完成',timeout=6500)
+            click('close')
+            trace_lines=[json.loads(line) for line in claude_trace.read_text(encoding='utf-8').splitlines()[trace_before_draft:]]
+            assert len(trace_lines)==2, trace_lines
+            assert trace_lines[0]['cwd']==draft_proj_real, trace_lines[0]
+            assert '--model' in trace_lines[0]['argv'] and 'claude-sonnet-4-5' in trace_lines[0]['argv'], trace_lines[0]['argv']
+            assert 'plan' in trace_lines[0]['argv'] and 'acceptEdits' not in trace_lines[0]['argv'], trace_lines[0]['argv']
+            assert trace_lines[1]['cwd']==draft_proj_real, trace_lines[1]
+            assert '--model' in trace_lines[1]['argv'] and 'claude-haiku-4-5' in trace_lines[1]['argv'], trace_lines[1]['argv']
+            assert 'plan' in trace_lines[1]['argv'] and 'acceptEdits' not in trace_lines[1]['argv'], trace_lines[1]['argv']
+            assert '"source": "s1"' in trace_lines[1]['prompt'] or '"source":"s1"' in trace_lines[1]['prompt'], trace_lines[1]['prompt']
+            # 2. Invalid proposals must be rejected with clear errors (no silent fallback to desk, no edit grant, no runs)
+            go('runs')
+            runs_after_confirm=p.locator('#runRows .runRow').count()
+            assert runs_after_confirm==runs_before_draft+1
+            # Seed a recognizable builder state to verify rejected proposals never overwrite it
+            go('build')
+            p.locator('[data-step="0"] [name=Node]').select_option('local')
+            p.locator('[data-step="0"] [name=Project]').select_option('draft-proj')
+            p.locator('[data-step="0"] [name=Prompt]').fill('SENTINEL_KEEP_BUILDER')
+            go('chat')
+            invalid_cases=[
+                ('PROPOSAL_UNKNOWN_PROJ', ('nonexistent-proj',)),
+                ('PROPOSAL_EDIT_MODE', ('编辑权限',)),
+                ('PROPOSAL_BAD_TIMEOUT', ('超时',)),
+                ('PROPOSAL_DUP_STEP', ('重复',)),
+                ('PROPOSAL_FWD_DEP', ('前面的步骤',)),
+                ('PROPOSAL_UNKNOWN_NODE', ('ghost-node',)),
+                ('PROPOSAL_VERSION_PROJ', ('version', '节点级操作', 'draft-proj')),
+                ('PROPOSAL_HEALTH_PROJ', ('health', '节点级操作', 'draft-proj')),
+            ]
+            trace_before_invalid=len(claude_trace.read_text(encoding='utf-8').splitlines()) if claude_trace.exists() else 0
+            for trigger, expected_errs in invalid_cases:
+                chat(trigger)
+                p.locator('[data-act="proposal"]').last.click()
+                for expected_err in expected_errs:
+                    expect(p.locator('#toast')).to_contain_text(expected_err)
+                # Must remain on chat tab (never imported into builder or silently reset to desk)
+                expect(p.locator('#prompt')).to_be_visible()
+            assert (len(claude_trace.read_text(encoding='utf-8').splitlines()) if claude_trace.exists() else 0)==trace_before_invalid
+            # Verify existing builder state was not overwritten with desk and 0 new runs were created
+            go('build')
+            expect(p.locator('.step')).to_have_count(1)
+            expect(p.locator('[data-step="0"] [name=Action]')).to_have_value('ask')
+            expect(p.locator('[data-step="0"] [name=Project]')).to_have_value('draft-proj')
+            expect(p.locator('[data-step="0"] [name=Prompt]')).to_have_value('SENTINEL_KEEP_BUILDER')
+            go('runs')
+            assert p.locator('#runRows .runRow').count()==runs_after_confirm
+            go('chat')
+            # 2b. Valid node-scoped version (Project omitted) + health (explicit default desk) import cleanly without executing
+            chat('PROPOSAL_NODE_SCOPED_VALID')
+            p.locator('[data-act="proposal"]').last.click()
+            expect(p.locator('.step')).to_have_count(2)
+            expect(p.locator('[data-step="0"] [name=Action]')).to_have_value('version')
+            expect(p.locator('[data-step="0"] [name=Agent]')).to_have_value('claude')
+            expect(p.locator('[data-step="0"] [name=Timeout]')).to_have_value('35')
+            expect(p.locator('[data-step="1"] [name=Action]')).to_have_value('health')
+            expect(p.locator('[data-step="1"] [name=Timeout]')).to_have_value('25')
+            expect(p.locator('[data-step="1"] [name=dep0]')).to_have_value('after')
+            click('review')
+            expect(p.locator('#dialog')).to_contain_text('CLI 版本 · 35 秒')
+            expect(p.locator('#dialog')).to_contain_text('节点状态 · 25 秒')
+            click('close')
+            expect(p.locator('#dialog')).not_to_be_visible()
+            go('chat')
+            # 3. Legacy minimal proposal (no Project/Model/Timeout/Mode) still works with defaults
+            chat('PROPOSAL_LEGACY_MIN')
+            p.locator('[data-act="proposal"]').last.click()
+            expect(p.locator('.step')).to_have_count(1)
+            expect(p.locator('[data-step="0"] [name=Project]')).to_have_value('desk')
+            expect(p.locator('[data-step="0"] [name=Model]')).to_have_value('')
+            expect(p.locator('[data-step="0"] [name=Mode]')).to_have_value('plan')
+            expect(p.locator('[data-step="0"] [name=Timeout]')).to_have_value('900')
+            go('runs')
+            assert p.locator('#runRows .runRow').count()==runs_after_confirm
+            go('hosts')
+            p.locator('.projectList .agentRow[data-project="draft-proj"] [data-act="dropProject"]').click()
+            click('confirm')
+            draft_proj_dir.rmdir()
             for w,h in [(840,580),(1280,780),(1920,1080)]:
                 p.set_viewport_size(dict(width=w,height=h))
                 for tab in ['chat','hosts','settings','memory','build','runs']:

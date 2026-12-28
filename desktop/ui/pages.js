@@ -460,6 +460,7 @@ function validateJob() {
       (s.Action !== "health" && !state.nodes[s.Node].projects?.includes(s.Project)) ||
       (s.Action !== "health" && (!s.Agent || !activeModels(state.nodes[s.Node]).includes(s.Agent))) ||
       (s.Action === "ask" && !s.Prompt.trim()) ||
+      !Number.isInteger(s.Timeout) ||
       s.Timeout < 1 ||
       s.Timeout > 14400,
   )
