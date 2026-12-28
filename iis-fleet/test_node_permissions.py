@@ -499,6 +499,67 @@ class NodePermissionTests(unittest.TestCase):
         self.assertEqual(len(self.invocations()), 1)
         self.assertTrue((self.work_demo / '.edited-marker').exists())
 
+    def test_mixed_valid_and_invalid_entries_compat(self):
+        # PR #4 compatibility: independent invalid entries in projects.json or editable.json
+        # must not hide valid projects/edit entries and must never expand permissions.
+        sym_dir = self.home / 'work/sym-mixed'
+        sym_dir.symlink_to(self.work_demo)
+        self.write_cfg('projects.json', {
+            'demo': str(self.work_demo),
+            'ro': str(self.work_ro),
+            'bad_root': '/',
+            'bad_sym': str(sym_dir),
+            'bad_rel': 'work/demo',
+            'bad_int': 123,
+            '../bad-alias': str(self.work_demo),
+            'bad name': str(self.work_ro),
+        })
+        self.write_cfg('editable.json', [
+            'demo',
+            'desk',
+            'bad_root',
+            'bad_sym',
+            'unregistered',
+            '../bad-alias',
+            123,
+            None,
+            {'ro': True},
+            ['ro'],
+        ])
+
+        inv = self.run_node({'op': 'inventory'})
+        self.assertEqual(inv['projects'], ['desk', 'demo', 'ro'])
+        self.assertEqual(inv['editable'], {'desk': False, 'demo': True, 'ro': False})
+        serialized = json.dumps(inv)
+        for hidden in ('bad_root', 'bad_sym', 'bad_rel', 'bad_int', '../bad-alias', 'bad name', 'unregistered'):
+            self.assertNotIn(hidden, serialized)
+
+        # Valid entries continue to work according to their own permissions.
+        res, _ = self.start_and_wait(self.make_job(project='demo', mode='edit'))
+        self.assertEqual(res['state'], 'success', res)
+        self.assertTrue((self.work_demo / '.edited-marker').exists())
+
+        res, _ = self.start_and_wait(self.make_job(project='ro', mode='plan'))
+        self.assertEqual(res['state'], 'success', res)
+        count_before = len(self.invocations())
+
+        # Read-only project, desk, and invalid entries cannot escalate to edit or execute.
+        for alias, mode in (
+            ('ro', 'edit'),
+            ('desk', 'edit'),
+            ('bad_root', 'plan'),
+            ('bad_root', 'edit'),
+            ('bad_sym', 'plan'),
+            ('bad_sym', 'edit'),
+            ('bad_rel', 'plan'),
+            ('bad_int', 'plan'),
+        ):
+            res, _ = self.start_and_wait(self.make_job(project=alias, mode=mode))
+            self.assertEqual(res['state'], 'failed', f'{alias}/{mode} unexpectedly succeeded: {res}')
+
+        self.assertEqual(len(self.invocations()), count_before)
+        self.assertFalse((self.work_ro / '.edited-marker').exists())
+
 
 if __name__ == '__main__':
     unittest.main()
