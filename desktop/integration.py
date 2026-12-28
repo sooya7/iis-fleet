@@ -1205,10 +1205,111 @@ sys.exit(1)
             # Ordinary reuse still opens builder with all 3 steps without auto-running
             p.locator('#dialog footer [data-act="reuse"]').click()
             expect(p.locator('.step')).to_have_count(3)
-            # Remove project -> original run now explicitly shows ineligible notice (no fallback to desk)
-            go('hosts')
-            p.locator('.projectList .agentRow[data-project="retry-ro"] [data-act="dropProject"]').click()
-            click('confirm')
+            # Delayed real /api/previewRetry race tests (never fake responses):
+            def install_preview_gate():
+                p.evaluate("""() => {
+                    window.__origPreviewFetch = window.fetch.bind(window)
+                    window.__slowPreviewReady = false
+                    window.__slowPreviewConsumed = false
+                    window.__releaseSlowPreview = null
+                    window.fetch = async (url, opts) => {
+                        if (url === '/api/previewRetry') {
+                            const resp = await window.__origPreviewFetch(url, opts)
+                            await new Promise((resolve) => {
+                                window.__slowPreviewReady = true
+                                window.__releaseSlowPreview = resolve
+                            })
+                            const origJson = resp.json.bind(resp)
+                            resp.json = async () => {
+                                try {
+                                    return await origJson()
+                                } finally {
+                                    window.__slowPreviewConsumed = true
+                                }
+                            }
+                            return resp
+                        }
+                        return window.__origPreviewFetch(url, opts)
+                    }
+                }""")
+            def release_preview_gate():
+                p.evaluate("""() => {
+                    if (window.__releaseSlowPreview) window.__releaseSlowPreview()
+                    if (window.__origPreviewFetch) window.fetch = window.__origPreviewFetch
+                }""")
+                p.wait_for_function('() => window.__slowPreviewConsumed === true', timeout=3000)
+                p.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+            # 1) Delayed 200 /api/previewRetry: close detail + switch to Settings before release -> must NOT pop over Settings
+            go('runs')
+            p.locator(f'#runRows .runRow[data-arg="{orig_retry_run_id}"]').click()
+            expect(p.locator('#dialog [data-act="retryPreview"]')).to_be_visible()
+            install_preview_gate()
+            p.locator('#dialog [data-act="retryPreview"]').click()
+            p.wait_for_function('() => window.__slowPreviewReady === true', timeout=3000)
+            p.locator('#dialog [data-act="close"]').first.click()
+            expect(p.locator('#dialog')).not_to_be_visible()
+            go('settings')
+            expect(p.locator('#config')).to_be_visible()
+            release_preview_gate()
+            expect(p.locator('#dialog')).not_to_be_visible()
+            expect(p.locator('#config')).to_be_visible()
+            # 2) Delayed 200 /api/previewRetry: close and open another run's detail -> late response must NOT hijack new detail
+            go('runs')
+            p.locator(f'#runRows .runRow[data-arg="{orig_retry_run_id}"]').click()
+            install_preview_gate()
+            p.locator('#dialog [data-act="retryPreview"]').click()
+            p.wait_for_function('() => window.__slowPreviewReady === true', timeout=3000)
+            p.locator('#dialog [data-act="close"]').first.click()
+            p.locator(f'#runRows .runRow[data-arg="{new_retry_run_id}"]').click()
+            expect(p.locator('#dialog')).to_have_attribute('data-run', new_retry_run_id)
+            release_preview_gate()
+            expect(p.locator('#dialog')).to_be_visible()
+            expect(p.locator('#dialog')).to_have_attribute('data-run', new_retry_run_id)
+            assert p.locator('#dialog [data-retry-preview]').count()==0
+            click('close','#dialog')
+            # 3) Background tick() auto-refresh while another task is live MUST NOT invalidate a valid in-flight previewRetry
+            for sig_name in ('UI_QUIET.started', 'UI_QUIET.finish'):
+                (sig_dir/sig_name).unlink(missing_ok=True)
+            start_local_claude_task('后台运行不干扰预览','UI_QUIET')
+            wait_sig('UI_QUIET.started')
+            click('close','#dialog')
+            go('runs')
+            p.locator(f'#runRows .runRow[data-arg="{orig_retry_run_id}"]').click()
+            install_preview_gate()
+            p.locator('#dialog [data-act="retryPreview"]').click()
+            p.wait_for_function('() => window.__slowPreviewReady === true', timeout=3000)
+            # Let at least one 1s tick() auto-refresh cycle execute while previewRetry is in flight
+            p.wait_for_timeout(1300)
+            release_preview_gate()
+            expect(p.locator('#dialog [data-retry-preview]')).to_be_visible()
+            p.locator('#dialog footer [data-act="close"]').click()
+            expect(p.locator('#dialog')).not_to_be_visible()
+            send_sig('UI_QUIET.finish')
+            expect(p.locator('.runRow',has_text='后台运行不干扰预览').first).to_contain_text('已完成',timeout=6000)
+            # 4) Delayed 400 error /api/previewRetry: drop project via API while detail is open, hold real 400,
+            # press Escape + switch to Settings -> late error must NOT pop refusal modal over Settings
+            p.locator(f'#runRows .runRow[data-arg="{orig_retry_run_id}"]').click()
+            expect(p.locator('#dialog [data-act="retryPreview"]')).to_be_visible()
+            p.evaluate("""async () => {
+                const r = await fetch('/api/project', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json', 'X-Fleet': sessionStorage.fleet},
+                    body: JSON.stringify({Project: {Name: 'retry-ro'}, Remove: true})
+                })
+                if (!r.ok) throw new Error('drop project failed')
+            }""")
+            install_preview_gate()
+            p.locator('#dialog [data-act="retryPreview"]').click()
+            p.wait_for_function('() => window.__slowPreviewReady === true', timeout=3000)
+            p.keyboard.press('Escape')
+            expect(p.locator('#dialog')).not_to_be_visible()
+            go('settings')
+            expect(p.locator('#config')).to_be_visible()
+            release_preview_gate()
+            expect(p.locator('#dialog')).not_to_be_visible()
+            expect(p.locator('#config')).to_be_visible()
+            # Refresh state -> removed project now explicitly shows ineligible notice in detail (no fallback to desk)
+            p.reload();p.locator('#prompt').wait_for()
             go('runs')
             p.locator(f'#runRows .runRow[data-arg="{orig_retry_run_id}"]').click()
             expect(p.locator('#dialog [data-retry-ineligible="1"]')).to_contain_text('已移除或未授权')

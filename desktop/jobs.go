@@ -75,7 +75,7 @@ func (a *App) start(r Run) (string, error) {
 			if e != nil {
 				return "", e
 			}
-			if s.Project != "" && s.Project != "desk" {
+			if s.Project != "" {
 				projectPaths[s.Project] = cwd
 			}
 		}
@@ -272,7 +272,7 @@ func (a *App) mixed(ctx context.Context, r *Run) error {
 		var workdirErr error
 		if s.Node == "local" && s.Action != "health" {
 			resolvedWorkdir, workdirErr = a.directory(s)
-			if workdirErr == nil && s.Project != "" && s.Project != "desk" {
+			if workdirErr == nil && s.Project != "" {
 				if expectedPath, ok := r.ProjectPaths[s.Project]; ok && expectedPath != "" && resolvedWorkdir != expectedPath {
 					workdirErr = errors.New("项目目录已发生变化，已中止执行")
 				}

@@ -77,6 +77,15 @@ func TestRetryFixtureHelper(t *testing.T) {
 	case "RETRY_STEP_C":
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"result": "SYNTH_RECEIPT_C_OK"})
 		os.Exit(0)
+	case "RETRY_STEP_C_FAIL_ONCE":
+		marker := filepath.Join(dir, "step_c_failed_once")
+		if _, err := os.Stat(marker); os.IsNotExist(err) {
+			_ = os.WriteFile(marker, []byte("1"), 0600)
+			_, _ = os.Stderr.WriteString("transient failure C\n")
+			os.Exit(1)
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"result": "SYNTH_RECEIPT_C2_OK"})
+		os.Exit(0)
 	case "RETRY_STEP_FAIL_ALWAYS":
 		os.Exit(1)
 	case "RETRY_STEP_HOLD":
@@ -331,19 +340,21 @@ func TestSafeRetryIgnoresUntrustedUIPayload(t *testing.T) {
 
 	origID := id()
 	nowSec := time.Now().Unix()
+	deskDir := filepath.Join(a.dir, "desk")
 	src := Run{
-		ID:      origID,
-		Title:   "真实原任务",
-		State:   "failed",
-		At:      now(),
-		Updated: now(),
+		ID:           origID,
+		Title:        "真实原任务",
+		State:        "failed",
+		At:           now(),
+		Updated:      now(),
+		ProjectPaths: map[string]string{"desk": deskDir},
 		Steps: []Step{
 			{Name: "s1", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "desk", Timeout: 60, Prompt: "RETRY_STEP_A 真实指令"},
 			{Name: "s2", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "desk", Timeout: 60, Prompt: "RETRY_STEP_C 真实汇总", Include: []string{"s1"}},
 		},
 		Results: map[string]Result{
-			"s1": {State: "success", Node: "local", Agent: "claude", Output: "TRUSTED_SERVER_RECEIPT_A", Started: nowSec - 2, Checked: nowSec - 1, ExecID: id()},
-			"s2": {State: "failed", Node: "local", Agent: "claude", Output: "boom", Started: nowSec - 1, Checked: nowSec, ExecID: id()},
+			"s1": {State: "success", Node: "local", Agent: "claude", Output: "TRUSTED_SERVER_RECEIPT_A", Started: nowSec - 2, Checked: nowSec - 1, ExecID: id(), Workdir: deskDir},
+			"s2": {State: "failed", Node: "local", Agent: "claude", Output: "boom", Started: nowSec - 1, Checked: nowSec, ExecID: id(), Workdir: deskDir},
 		},
 	}
 	if err := a.save("runs", origID, src); err != nil {
@@ -677,20 +688,22 @@ func TestSafeRetryDuplicateClickConcurrencyAndCancel(t *testing.T) {
 	nowSec := time.Now().Unix()
 
 	srcID := id()
+	deskDir := filepath.Join(a.dir, "desk")
 	src := Run{
-		ID:      srcID,
-		Title:   "并发与取消测试",
-		State:   "failed",
-		At:      now(),
-		Updated: now(),
+		ID:           srcID,
+		Title:        "并发与取消测试",
+		State:        "failed",
+		At:           now(),
+		Updated:      now(),
+		ProjectPaths: map[string]string{"desk": deskDir},
 		Steps: []Step{
 			{Name: "s1", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "desk", Timeout: 60, Prompt: "RETRY_STEP_A"},
 			{Name: "s2", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "desk", Timeout: 60, Prompt: "RETRY_STEP_HOLD", After: []string{"s1"}},
 			{Name: "s3", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "desk", Timeout: 60, Prompt: "RETRY_STEP_C", Include: []string{"s1", "s2"}},
 		},
 		Results: map[string]Result{
-			"s1": {State: "success", Node: "local", Agent: "claude", Output: "A_OK", Started: nowSec - 2, Checked: nowSec - 1, ExecID: id()},
-			"s2": {State: "failed", Node: "local", Agent: "claude", Output: "B_ERR", Started: nowSec - 1, Checked: nowSec, ExecID: id()},
+			"s1": {State: "success", Node: "local", Agent: "claude", Output: "A_OK", Started: nowSec - 2, Checked: nowSec - 1, ExecID: id(), Workdir: deskDir},
+			"s2": {State: "failed", Node: "local", Agent: "claude", Output: "B_ERR", Started: nowSec - 1, Checked: nowSec, ExecID: id(), Workdir: deskDir},
 			"s3": {State: "blocked", Node: "local", Agent: "claude"},
 		},
 	}
@@ -770,19 +783,21 @@ func TestSafeRetryMissingOriginalAgentRefused(t *testing.T) {
 	nowSec := time.Now().Unix()
 
 	srcID := id()
+	deskDir := filepath.Join(a.dir, "desk")
 	src := Run{
-		ID:      srcID,
-		Title:   "缺失原Agent测试",
-		State:   "failed",
-		At:      now(),
-		Updated: now(),
+		ID:           srcID,
+		Title:        "缺失原Agent测试",
+		State:        "failed",
+		At:           now(),
+		Updated:      now(),
+		ProjectPaths: map[string]string{"desk": deskDir},
 		Steps: []Step{
 			{Name: "s1", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "desk", Timeout: 60, Prompt: "A"},
 			{Name: "s2", Node: "local", Action: "ask", Agent: "codex", Mode: "plan", Project: "desk", Timeout: 60, Prompt: "B", After: []string{"s1"}},
 		},
 		Results: map[string]Result{
-			"s1": {State: "success", Node: "local", Agent: "claude", Output: "A_OK", Started: nowSec - 2, Checked: nowSec - 1},
-			"s2": {State: "failed", Node: "local", Agent: "codex", Output: "B_ERR", Started: nowSec - 1, Checked: nowSec},
+			"s1": {State: "success", Node: "local", Agent: "claude", Output: "A_OK", Started: nowSec - 2, Checked: nowSec - 1, Workdir: deskDir},
+			"s2": {State: "failed", Node: "local", Agent: "codex", Output: "B_ERR", Started: nowSec - 1, Checked: nowSec, Workdir: deskDir},
 		},
 	}
 	if err := a.save("runs", srcID, src); err != nil {
@@ -790,6 +805,343 @@ func TestSafeRetryMissingOriginalAgentRefused(t *testing.T) {
 	}
 	if _, err := a.previewRetry(srcID); err == nil || !strings.Contains(err.Error(), "禁止切换为其他 Agent") {
 		t.Fatalf("expected missing original agent rejection, got: %v", err)
+	}
+}
+
+func TestSafeRetryLegacyDBUpgradeSameAndRelinkedAlias(t *testing.T) {
+	_, traceDir := setupRetryFixture(t)
+	appDir := t.TempDir()
+	dirOld := t.TempDir()
+	dirNew := t.TempDir()
+
+	// Seed a database using the exact previous-version JSON schema (no ProjectPaths,
+	// no Workdir, no ExecID, no ReusedFrom, no RetryOf, no RetryFingerprint).
+	a1, err := openApp(appDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a1.project(Project{Name: "work", Path: dirOld, Edit: false}, false); err != nil {
+		t.Fatal(err)
+	}
+	nowSec := time.Now().Unix()
+	legacyWorkID := id()
+	legacyWorkJSON := map[string]any{
+		"ID":      legacyWorkID,
+		"Title":   "上版旧记录-work",
+		"Alias":   "",
+		"Remote":  "",
+		"State":   "failed",
+		"Error":   "",
+		"At":      now(),
+		"Updated": now(),
+		"Steps": []map[string]any{
+			{"Name": "s1", "Node": "local", "Agent": "claude", "Action": "ask", "Model": "", "Mode": "plan", "Project": "work", "Prompt": "RETRY_STEP_A", "Timeout": 60},
+			{"Name": "s2", "Node": "local", "Agent": "claude", "Action": "ask", "Model": "", "Mode": "plan", "Project": "work", "Prompt": "RETRY_STEP_B", "Timeout": 60, "After": []string{"s1"}},
+			{"Name": "s3", "Node": "local", "Agent": "claude", "Action": "ask", "Model": "", "Mode": "plan", "Project": "work", "Prompt": "RETRY_STEP_C", "Timeout": 60, "Include": []string{"s1", "s2"}},
+		},
+		"Results": map[string]map[string]any{
+			"s1": {"State": "success", "Output": "OLD_DIR_RECEIPT_A", "Node": "local", "Agent": "claude", "Started": nowSec - 3, "Checked": nowSec - 2},
+			"s2": {"State": "failed", "Output": "boom", "Node": "local", "Agent": "claude", "Started": nowSec - 2, "Checked": nowSec - 1},
+			"s3": {"State": "blocked", "Output": "", "Node": "local", "Agent": "claude", "Started": 0, "Checked": 0},
+		},
+	}
+	if err := a1.save("runs", legacyWorkID, legacyWorkJSON); err != nil {
+		t.Fatal(err)
+	}
+	legacyDeskID := id()
+	legacyDeskJSON := map[string]any{
+		"ID":      legacyDeskID,
+		"Title":   "上版旧记录-desk",
+		"State":   "failed",
+		"At":      now(),
+		"Updated": now(),
+		"Steps": []map[string]any{
+			{"Name": "s1", "Node": "local", "Agent": "claude", "Action": "ask", "Mode": "plan", "Project": "desk", "Prompt": "RETRY_STEP_A", "Timeout": 60},
+			{"Name": "s2", "Node": "local", "Agent": "claude", "Action": "ask", "Mode": "plan", "Project": "desk", "Prompt": "RETRY_STEP_C", "Timeout": 60, "Include": []string{"s1"}},
+		},
+		"Results": map[string]map[string]any{
+			"s1": {"State": "success", "Output": "OLD_DESK_RECEIPT_A", "Node": "local", "Agent": "claude", "Started": nowSec - 2, "Checked": nowSec - 1},
+			"s2": {"State": "failed", "Output": "boom", "Node": "local", "Agent": "claude", "Started": nowSec - 1, "Checked": nowSec},
+		},
+	}
+	if err := a1.save("runs", legacyDeskID, legacyDeskJSON); err != nil {
+		t.Fatal(err)
+	}
+	a1.close()
+
+	// Upgrade: reopen the same database with current version.
+	a, err := openApp(appDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.close()
+
+	// 1. Even with the SAME alias pointing to the exact same directory, missing historical scope must be refused.
+	if _, err := a.previewRetry(legacyWorkID); err == nil || !strings.Contains(err.Error(), "工作目录快照") {
+		t.Fatalf("expected legacy work run with same alias to be refused for missing scope snapshot, got: %v", err)
+	}
+	if _, err := a.retryFailed(legacyWorkID, id(), "fakefp"); err == nil || !strings.Contains(err.Error(), "工作目录快照") {
+		t.Fatalf("expected retryFailed on legacy work run to be refused, got: %v", err)
+	}
+	if _, err := a.previewRetry(legacyDeskID); err == nil || !strings.Contains(err.Error(), "工作目录快照") {
+		t.Fatalf("expected legacy desk run to be refused for missing scope snapshot, got: %v", err)
+	}
+
+	// 2. Relink alias "work" via normal previewRelink/relinkProject to another directory -> MUST STILL BE REFUSED!
+	rp, err := a.previewRelink(Project{Name: "work", Path: dirNew, Edit: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.relinkProject(Project{Name: "work", Path: dirNew, Edit: false}, RelinkExpect{OldPath: rp.OldPath, OldEdit: rp.OldEdit, Revision: rp.Revision}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.previewRetry(legacyWorkID); err == nil || !strings.Contains(err.Error(), "工作目录快照") {
+		t.Fatalf("expected legacy work run after relink to be refused (never execute B/C in new dir), got: %v", err)
+	}
+	if _, err := a.retryFailed(legacyWorkID, id(), "fakefp"); err == nil || !strings.Contains(err.Error(), "工作目录快照") {
+		t.Fatalf("expected retryFailed after relink on legacy work run to be refused, got: %v", err)
+	}
+	if len(readRetryCalls(t, traceDir)) != 0 {
+		t.Fatalf("expected 0 CLI calls for refused legacy runs, got %d", len(readRetryCalls(t, traceDir)))
+	}
+	if len(entries[Run](a, "runs")) != 2 {
+		t.Fatalf("expected no new runs created, got %d", len(entries[Run](a, "runs")))
+	}
+}
+
+func TestSafeRetryDeskScopeMissingBlockedScopeAndNoWorkdirBackfill(t *testing.T) {
+	_, traceDir := setupRetryFixture(t)
+	appDir1 := t.TempDir()
+	a, err := openApp(appDir1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.close()
+
+	// 1. Real default desk workflow saves definite ProjectPaths["desk"] & Workdir, and retries cleanly.
+	deskID := id()
+	deskRun := Run{
+		ID:    deskID,
+		Title: "默认desk范围验证",
+		Steps: []Step{
+			{Name: "s1", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "desk", Timeout: 60, Prompt: "RETRY_STEP_A"},
+			{Name: "s2", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "desk", Timeout: 60, Prompt: "RETRY_STEP_B", After: []string{"s1"}},
+			{Name: "s3", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "desk", Timeout: 60, Prompt: "RETRY_STEP_C", Include: []string{"s1", "s2"}},
+		},
+	}
+	if _, err := a.start(deskRun); err != nil {
+		t.Fatal(err)
+	}
+	deskFirst := waitRunDone(t, a, deskID, 15*time.Second)
+	wantDesk := filepath.Join(appDir1, "desk")
+	if deskFirst.ProjectPaths["desk"] != wantDesk {
+		t.Fatalf("expected ProjectPaths[desk]=%q, got %+v", wantDesk, deskFirst.ProjectPaths)
+	}
+	if deskFirst.Results["s1"].Workdir != wantDesk || deskFirst.Results["s2"].Workdir != wantDesk || deskFirst.Results["s3"].Workdir != "" {
+		t.Fatalf("unexpected step workdirs on initial desk run: %+v", deskFirst.Results)
+	}
+	prevDesk, err := a.previewRetry(deskID)
+	if err != nil {
+		t.Fatalf("valid desk run should be previewable: %v", err)
+	}
+	deskRetryID := id()
+	if _, err := a.retryFailed(deskID, deskRetryID, prevDesk.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	deskRetryDone := waitRunDone(t, a, deskRetryID, 15*time.Second)
+	if deskRetryDone.State != "success" || deskRetryDone.ProjectPaths["desk"] != wantDesk {
+		t.Fatalf("desk retry failed or lost ProjectPaths[desk]: %+v", deskRetryDone)
+	}
+	if deskRetryDone.Results["s1"].Workdir != wantDesk || deskRetryDone.Results["s2"].Workdir != wantDesk || deskRetryDone.Results["s3"].Workdir != wantDesk {
+		t.Fatalf("desk retry did not preserve workdirs: %+v", deskRetryDone.Results)
+	}
+
+	// 2. If desk run record is loaded under a DIFFERENT appDir (desk moved), previewRetry must refuse.
+	appDir2 := t.TempDir()
+	a2, err := openApp(appDir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a2.close()
+	if err := a2.save("runs", deskFirst.ID, deskFirst); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a2.previewRetry(deskFirst.ID); err == nil || !strings.Contains(err.Error(), "默认工作目录（desk）已变化") {
+		t.Fatalf("expected moved desk directory to be refused, got: %v", err)
+	}
+
+	// 3. Missing blocked-step scope: s1/s2 on workA (present in ProjectPaths), s3 blocked on workB (MISSING in ProjectPaths).
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	realA, _ := filepath.EvalSymlinks(dirA)
+	if err := a.project(Project{Name: "workA", Path: dirA, Edit: false}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.project(Project{Name: "workB", Path: dirB, Edit: false}, false); err != nil {
+		t.Fatal(err)
+	}
+	nowSec := time.Now().Unix()
+	missingBlockedID := id()
+	missingBlockedRun := Run{
+		ID:           missingBlockedID,
+		Title:        "缺失受阻步骤范围",
+		State:        "failed",
+		At:           now(),
+		Updated:      now(),
+		ProjectPaths: map[string]string{"workA": realA}, // workB intentionally missing!
+		Steps: []Step{
+			{Name: "s1", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "workA", Timeout: 60, Prompt: "A"},
+			{Name: "s2", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "workA", Timeout: 60, Prompt: "B", After: []string{"s1"}},
+			{Name: "s3", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "workB", Timeout: 60, Prompt: "C", Include: []string{"s1", "s2"}},
+		},
+		Results: map[string]Result{
+			"s1": {State: "success", Node: "local", Agent: "claude", Output: "A_OK", Started: nowSec - 2, Checked: nowSec - 1, Workdir: realA},
+			"s2": {State: "failed", Node: "local", Agent: "claude", Output: "B_ERR", Started: nowSec - 1, Checked: nowSec, Workdir: realA},
+			"s3": {State: "blocked", Node: "local", Agent: "claude"},
+		},
+	}
+	if err := a.save("runs", missingBlockedID, missingBlockedRun); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.previewRetry(missingBlockedID); err == nil || !strings.Contains(err.Error(), "s3（workB）的工作目录快照") {
+		t.Fatalf("expected missing blocked-step scope to be refused, got: %v", err)
+	}
+
+	// 4. Reused step missing Workdir even when ProjectPaths is present -> must refuse (never backfill from live alias).
+	missingWorkdirID := id()
+	missingWorkdirRun := Run{
+		ID:           missingWorkdirID,
+		Title:        "复用步骤缺Workdir",
+		State:        "failed",
+		At:           now(),
+		Updated:      now(),
+		ProjectPaths: map[string]string{"workA": realA},
+		Steps: []Step{
+			{Name: "s1", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "workA", Timeout: 60, Prompt: "A"},
+			{Name: "s2", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "workA", Timeout: 60, Prompt: "B", After: []string{"s1"}},
+		},
+		Results: map[string]Result{
+			"s1": {State: "success", Node: "local", Agent: "claude", Output: "A_OK", Started: nowSec - 2, Checked: nowSec - 1, Workdir: ""},
+			"s2": {State: "failed", Node: "local", Agent: "claude", Output: "B_ERR", Started: nowSec - 1, Checked: nowSec, Workdir: realA},
+		},
+	}
+	if err := a.save("runs", missingWorkdirID, missingWorkdirRun); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.previewRetry(missingWorkdirID); err == nil || !strings.Contains(err.Error(), "缺少原工作目录执行记录") {
+		t.Fatalf("expected reused step missing Workdir to be refused, got: %v", err)
+	}
+	_ = traceDir
+}
+
+func TestSafeRetryRepeatedRetryTraceability(t *testing.T) {
+	_, traceDir := setupRetryFixture(t)
+	appDir := t.TempDir()
+	projDir := t.TempDir()
+	realProj, err := filepath.EvalSymlinks(projDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := openApp(appDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.close()
+
+	if err := a.project(Project{Name: "chain-ro", Path: projDir, Edit: false}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 1: A succeeds, B fails once, C blocked.
+	run1ID := id()
+	if _, err := a.start(Run{
+		ID:    run1ID,
+		Title: "多轮重试追踪",
+		Steps: []Step{
+			{Name: "s1", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "chain-ro", Timeout: 60, Prompt: "RETRY_STEP_A"},
+			{Name: "s2", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "chain-ro", Timeout: 60, Prompt: "RETRY_STEP_B", After: []string{"s1"}},
+			{Name: "s3", Node: "local", Action: "ask", Agent: "claude", Mode: "plan", Project: "chain-ro", Timeout: 60, Prompt: "RETRY_STEP_C_FAIL_ONCE", Include: []string{"s1", "s2"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	run1 := waitRunDone(t, a, run1ID, 15*time.Second)
+	if run1.State != "failed" || run1.Results["s1"].State != "success" || run1.Results["s2"].State != "failed" || run1.Results["s3"].State != "blocked" {
+		t.Fatalf("unexpected run1 state: %+v", run1.Results)
+	}
+	run1Snap, _ := json.Marshal(run1)
+
+	// Run 2 (retry of Run 1): A reused from Run 1, B succeeds, C fails once.
+	prev1, err := a.previewRetry(run1ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run2ID := id()
+	if _, err := a.retryFailed(run1ID, run2ID, prev1.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	run2 := waitRunDone(t, a, run2ID, 15*time.Second)
+	if run2.State != "failed" || run2.RetryOf != run1ID {
+		t.Fatalf("unexpected run2: state=%s retryOf=%s", run2.State, run2.RetryOf)
+	}
+	if run2.Results["s1"].ReusedFrom != run1ID || run2.Results["s2"].State != "success" || run2.Results["s3"].State != "failed" {
+		t.Fatalf("unexpected run2 results: %+v", run2.Results)
+	}
+	run2Snap, _ := json.Marshal(run2)
+
+	// Run 3 (retry of Run 2): A still traces back to Run 1, B reused from Run 2, C succeeds!
+	prev2, err := a.previewRetry(run2ID)
+	if err != nil {
+		t.Fatalf("previewRetry on run2 failed: %v", err)
+	}
+	if prev2.ReuseCount != 2 || prev2.RerunCount != 1 {
+		t.Fatalf("expected 2 reused + 1 rerun, got %+v", prev2)
+	}
+	if prev2.Steps[0].ReceiptRunID != run1ID || prev2.Steps[1].ReceiptRunID != run2ID {
+		t.Fatalf("unexpected receipt provenance in prev2: s1=%+v s2=%+v", prev2.Steps[0], prev2.Steps[1])
+	}
+	run3ID := id()
+	if _, err := a.retryFailed(run2ID, run3ID, prev2.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	run3 := waitRunDone(t, a, run3ID, 15*time.Second)
+	if run3.State != "success" || run3.RetryOf != run2ID {
+		t.Fatalf("unexpected run3: state=%s retryOf=%s", run3.State, run3.RetryOf)
+	}
+	if run3.Results["s1"].ReusedFrom != run1ID || run3.Results["s1"].ExecID != run1.Results["s1"].ExecID || run3.Results["s1"].Workdir != realProj {
+		t.Fatalf("run3 s1 provenance/workdir mismatch: %+v", run3.Results["s1"])
+	}
+	if run3.Results["s2"].ReusedFrom != run2ID || run3.Results["s2"].ExecID != run2.Results["s2"].ExecID || run3.Results["s2"].Workdir != realProj {
+		t.Fatalf("run3 s2 provenance/workdir mismatch: %+v", run3.Results["s2"])
+	}
+	if run3.Results["s3"].ReusedFrom != "" || run3.Results["s3"].ExecID == "" || run3.Results["s3"].ExecID == run2.Results["s3"].ExecID || run3.Results["s3"].Workdir != realProj {
+		t.Fatalf("run3 s3 fresh exec/workdir mismatch: %+v", run3.Results["s3"])
+	}
+	if run3.ProjectPaths["chain-ro"] != realProj {
+		t.Fatalf("run3 lost ProjectPaths: %+v", run3.ProjectPaths)
+	}
+
+	// Exact CLI call order across all 3 runs: A, B, B, C, C.
+	calls := readRetryCalls(t, traceDir)
+	gotKeys := make([]string, len(calls))
+	for i, c := range calls {
+		gotKeys[i] = c.Key
+	}
+	wantKeys := []string{"RETRY_STEP_A", "RETRY_STEP_B", "RETRY_STEP_B", "RETRY_STEP_C_FAIL_ONCE", "RETRY_STEP_C_FAIL_ONCE"}
+	if strings.Join(gotKeys, ",") != strings.Join(wantKeys, ",") {
+		t.Fatalf("unexpected CLI call sequence: got %v, want %v", gotKeys, wantKeys)
+	}
+
+	// Both Run 1 and Run 2 remain completely immutable.
+	var r1Check, r2Check Run
+	if !a.load("runs", run1ID, &r1Check) || !a.load("runs", run2ID, &r2Check) {
+		t.Fatal("previous runs missing")
+	}
+	r1Now, _ := json.Marshal(r1Check)
+	r2Now, _ := json.Marshal(r2Check)
+	if !bytes.Equal(run1Snap, r1Now) || !bytes.Equal(run2Snap, r2Now) {
+		t.Fatal("earlier runs mutated during repeated retries")
 	}
 }
 

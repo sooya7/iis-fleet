@@ -683,7 +683,7 @@ function liveProgressBlock(prog) {
     : "尚未收到输出 · 进程仍在运行，无输出不代表卡死"
   return `<div class="liveProgress ${hasOutput ? "hasOutput" : "quiet"}" data-live-step="${esc(prog.step)}"><div class="row spread"><span class="liveState">${hasOutput ? "最近有输出" : "尚未收到输出"}</span><small>当前步骤 ${esc(prog.step)} · 启动于 ${clockTime(prog.startedAt)} · 已运行 ${elapsed}</small></div><small>${esc(stateText)}</small></div>`
 }
-function detail(id) {
+function detail(id, fromTick = false) {
   const r = state.runs.find((x) => x.ID === id)
   if (!r) return
   currentRun = id
@@ -717,6 +717,7 @@ function detail(id) {
             ? btn("deleteRun", "trash-2", "", "icon", id, "删除本地记录")
             : ""),
     true,
+    Boolean(fromTick && sameRun),
   )
   $("#dialog").dataset.run = id
   $("#dialog .dialogBody").scrollTop = scroll

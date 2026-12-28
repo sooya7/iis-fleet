@@ -229,12 +229,31 @@ func (a *App) buildRetryPlanLocked(sourceID string) (*retryPlan, error) {
 		workdir := ""
 
 		if s.Action != "health" {
+			origPath := strings.TrimSpace(src.ProjectPaths[s.Project])
+			origStepDir := strings.TrimSpace(res.Workdir)
+			if origPath == "" {
+				return nil, fmt.Errorf("原运行缺少步骤 %s（%s）的工作目录快照（可能来自旧版本记录），无法证实原目录范围，禁止从失败步骤重试，请新建任务或使用「复用流程」", s.Name, s.Project)
+			}
+			if decision == "reuse" && origStepDir == "" {
+				return nil, fmt.Errorf("步骤 %s 缺少原工作目录执行记录，禁止凭当前配置回填，无法安全复用", s.Name)
+			}
+			if origStepDir != "" && origStepDir != origPath {
+				return nil, fmt.Errorf("步骤 %s 的原工作目录记录与原运行目录快照不一致，已拒绝重试", s.Name)
+			}
+
 			if s.Project == "desk" {
 				cwd, e := a.directory(s)
 				if e != nil {
 					return nil, fmt.Errorf("步骤 %s 的默认工作目录不可用：%s", s.Name, e.Error())
 				}
+				if cwd != origPath {
+					return nil, errors.New("默认工作目录（desk）已变化，与原运行目录不一致，已拒绝重试")
+				}
+				if origStepDir != "" && cwd != origStepDir {
+					return nil, fmt.Errorf("步骤 %s 原工作目录已变化，与当前默认目录不一致，已拒绝重试", s.Name)
+				}
 				workdir = cwd
+				projectPaths["desk"] = cwd
 			} else {
 				var p Project
 				if !a.load("projects", s.Project, &p) {
@@ -244,10 +263,10 @@ func (a *App) buildRetryPlanLocked(sourceID string) (*retryPlan, error) {
 				if e != nil || real != p.Path {
 					return nil, fmt.Errorf("项目「%s」目录不可达或已发生变化，请在节点页重新确认", s.Project)
 				}
-				if origPath := src.ProjectPaths[s.Project]; origPath != "" && real != origPath {
+				if real != origPath {
 					return nil, fmt.Errorf("项目「%s」已重新关联或移动到其他目录，与原运行目录不一致，已拒绝重试", s.Project)
 				}
-				if res.Workdir != "" && real != res.Workdir {
+				if origStepDir != "" && real != origStepDir {
 					return nil, fmt.Errorf("步骤 %s 原工作目录已变化，与当前项目目录不一致，已拒绝重试", s.Name)
 				}
 				workdir = real
@@ -292,7 +311,7 @@ func (a *App) buildRetryPlanLocked(sourceID string) (*retryPlan, error) {
 		}
 	}
 
-	fingerprint := retryFingerprint(src, steps, reused, projectSnaps, cliPaths)
+	fingerprint := retryFingerprint(src, steps, reused, projectPaths, projectSnaps, cliPaths)
 	if len(projectPaths) == 0 {
 		projectPaths = nil
 	}
@@ -314,12 +333,13 @@ func (a *App) buildRetryPlanLocked(sourceID string) (*retryPlan, error) {
 	}, nil
 }
 
-func retryFingerprint(src Run, steps []Step, reused map[string]Result, projectSnaps map[string]Project, cliPaths map[string]string) string {
+func retryFingerprint(src Run, steps []Step, reused map[string]Result, projectPaths map[string]string, projectSnaps map[string]Project, cliPaths map[string]string) string {
 	type reuseDigest struct {
 		Name       string
 		State      string
 		Node       string
 		Agent      string
+		Workdir    string
 		Started    int64
 		Checked    int64
 		ExecID     string
@@ -335,6 +355,7 @@ func retryFingerprint(src Run, steps []Step, reused map[string]Result, projectSn
 				State:      r.State,
 				Node:       r.Node,
 				Agent:      r.Agent,
+				Workdir:    r.Workdir,
 				Started:    r.Started,
 				Checked:    r.Checked,
 				ExecID:     r.ExecID,
@@ -342,6 +363,15 @@ func retryFingerprint(src Run, steps []Step, reused map[string]Result, projectSn
 				OutputHash: hex.EncodeToString(sum[:]),
 			})
 		}
+	}
+	pathKeys := make([]string, 0, len(projectPaths))
+	for k := range projectPaths {
+		pathKeys = append(pathKeys, k)
+	}
+	sort.Strings(pathKeys)
+	pathList := make([]string, 0, len(pathKeys))
+	for _, k := range pathKeys {
+		pathList = append(pathList, k+"="+projectPaths[k])
 	}
 	projKeys := make([]string, 0, len(projectSnaps))
 	for k := range projectSnaps {
@@ -368,6 +398,7 @@ func retryFingerprint(src Run, steps []Step, reused map[string]Result, projectSn
 		SourceState   string
 		Steps         json.RawMessage
 		Reused        []reuseDigest
+		ProjectPaths  []string
 		Projects      []Project
 		CLIs          []string
 	}{
@@ -376,6 +407,7 @@ func retryFingerprint(src Run, steps []Step, reused map[string]Result, projectSn
 		SourceState:   src.State,
 		Steps:         plan(steps),
 		Reused:        reusedList,
+		ProjectPaths:  pathList,
 		Projects:      projList,
 		CLIs:          cliList,
 	}
@@ -438,14 +470,11 @@ func (a *App) retryFailed(sourceID, newRunID, expectedFingerprint string) (strin
 
 	stamp := now()
 	results := make(map[string]Result, len(p.Steps))
-	for i, s := range p.Steps {
+	for _, s := range p.Steps {
 		if orig, ok := p.Reused[s.Name]; ok {
 			copied := orig
 			if copied.ReusedFrom == "" {
 				copied.ReusedFrom = p.Source.ID
-			}
-			if copied.Workdir == "" {
-				copied.Workdir = p.Preview.Steps[i].Workdir
 			}
 			results[s.Name] = copied
 		} else {

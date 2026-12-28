@@ -1,6 +1,11 @@
 "use strict"
 
 let retrySubmitting = false
+let retryPreviewReqSeq = 0
+
+function invalidateRetryPreview() {
+  retryPreviewReqSeq++
+}
 
 function retryEligibilityHint(r) {
   if (!r || r.State === "success" || r.State === "running") {
@@ -126,6 +131,29 @@ function retryEligibilityHint(r) {
         reason: `步骤 ${s.Name} 缺少原工作目录范围，禁止默默退回默认目录`,
       }
     }
+    const origSnap = String(r.ProjectPaths?.[s.Project] || "").trim()
+    if (!origSnap) {
+      return {
+        show: true,
+        eligible: false,
+        reason: `原运行缺少步骤 ${s.Name}（${s.Project}）的工作目录快照（可能来自旧版本记录），无法证实原目录范围，禁止部分重试`,
+      }
+    }
+    const stepWorkdir = String(results[s.Name]?.Workdir || "").trim()
+    if (results[s.Name]?.State === "success" && !stepWorkdir) {
+      return {
+        show: true,
+        eligible: false,
+        reason: `步骤 ${s.Name} 缺少原工作目录执行记录，禁止凭当前配置回填，无法安全复用`,
+      }
+    }
+    if (stepWorkdir && stepWorkdir !== origSnap) {
+      return {
+        show: true,
+        eligible: false,
+        reason: `步骤 ${s.Name} 的原工作目录记录与原运行目录快照不一致，已拒绝重试`,
+      }
+    }
     if (s.Project !== "desk") {
       const proj = (state.projects || []).find((p) => p.Name === s.Project)
       if (!proj) {
@@ -135,8 +163,7 @@ function retryEligibilityHint(r) {
           reason: `项目「${s.Project}」已移除或未授权，无法确认原工作目录范围，禁止退回默认目录`,
         }
       }
-      const origPath = r.ProjectPaths?.[s.Project] || results[s.Name]?.Workdir || ""
-      if (origPath && proj.Path !== origPath) {
+      if (proj.Path !== origSnap) {
         return {
           show: true,
           eligible: false,
@@ -204,10 +231,26 @@ function renderRetryStepPreview(s, sourceRunId) {
 }
 
 async function openRetryPreview(sourceRunID) {
+  const d = $("#dialog")
+  if (!d?.open || d.dataset.run !== sourceRunID) return
+  const reqSeq = ++retryPreviewReqSeq
+  const dialogSeq = modalSeq
+  const originTab = tab
+  const isPreviewValid = () => {
+    const curDialog = $("#dialog")
+    return (
+      reqSeq === retryPreviewReqSeq &&
+      modalSeq === dialogSeq &&
+      tab === originTab &&
+      Boolean(curDialog?.open && curDialog.dataset.run === sourceRunID)
+    )
+  }
+
   let preview
   try {
     preview = await api("previewRetry", { ID: sourceRunID })
   } catch (e) {
+    if (!isPreviewValid()) return
     modal(
       "无法从失败步骤重试",
       `<div class="retryNotice" data-retry-refused="1"><b>已拒绝从失败步骤重试</b><small>${esc(e.message || String(e))}</small></div>
@@ -216,6 +259,7 @@ async function openRetryPreview(sourceRunID) {
     )
     return
   }
+  if (!isPreviewValid()) return
 
   const retryRunID = uuid()
   const body = `<div class="retrySummary" data-retry-preview="${esc(preview.sourceRunId)}">

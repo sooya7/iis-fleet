@@ -80,10 +80,13 @@ function invalidateHistoryNav() {
   historyReqSeq++
   windowReqSeq++
 }
-function modal(title, html, footer = "", wide = false) {
+function modal(title, html, footer = "", wide = false, keepSeq = false) {
   const d = $("#dialog")
   if (d.dataset.history === "1") invalidateHistoryNav()
-  modalSeq++
+  if (!keepSeq) {
+    modalSeq++
+    if (typeof invalidateRetryPreview === "function") invalidateRetryPreview()
+  }
   delete d.dataset.run
   delete d.dataset.modelReq
   delete d.dataset.history
@@ -97,6 +100,7 @@ function close() {
     invalidateHistoryNav()
     delete d.dataset.history
   }
+  if (typeof invalidateRetryPreview === "function") invalidateRetryPreview()
   if (d?.open) d.close()
 }
 let confirmed = null
@@ -213,6 +217,7 @@ function go(k) {
     lastModelQuery = null
   }
   windowReqSeq++
+  if (typeof invalidateRetryPreview === "function") invalidateRetryPreview()
   close()
   tab = k
   render()
