@@ -788,6 +788,7 @@ document.addEventListener("click", (e) => {
 document.addEventListener("submit", (e) => e.preventDefault())
 $("#dialog").addEventListener("close", () => {
   const d = $("#dialog")
+  if (!d || d.open) return
   if (d.dataset.history === "1") {
     invalidateHistoryNav()
     delete d.dataset.history
