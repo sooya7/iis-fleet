@@ -1,4 +1,5 @@
 """Single-user Linux job runner. All operations are selected from a closed list."""
+import errno
 import fcntl
 import hashlib
 import json
@@ -7,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess as sp
 import sys
 import tempfile
@@ -18,6 +20,11 @@ AGENTS = ('agy', 'claude', 'codex', 'opencode')
 END = ('success', 'failed', 'cancelled', 'timeout', 'blocked')
 SAFE = r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,48}'
 MAX = 32768
+MAX_CONFIG_BYTES = 1048576
+
+
+class PolicyError(ValueError):
+    """Safe, path-free rejection error for project and permission policy checks."""
 
 
 def write(path, obj):
@@ -82,20 +89,155 @@ def binaries():
     return {a: shutil.which(a) for a in AGENTS}
 
 
+def _is_same_or_within(path, base):
+    return path == base or path.is_relative_to(base)
+
+
+def check_state_dir():
+    try:
+        st = os.lstat(ROOT)
+    except OSError:
+        raise PolicyError('state directory unavailable')
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise PolicyError('state directory must be a real directory')
+    if st.st_uid != os.getuid():
+        raise PolicyError('state directory must be owned by current user')
+    if st.st_mode & 0o022:
+        raise PolicyError('state directory must not be group or world writable')
+    return ROOT.resolve(strict=True)
+
+
+_MISSING = object()
+
+
+def read_config(path, label):
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return _MISSING
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PolicyError(f'{label} must not be a symlink')
+        raise PolicyError(f'{label} is unreadable')
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PolicyError(f'{label} must be a regular file')
+        if st.st_uid != os.getuid():
+            raise PolicyError(f'{label} must be owned by current user')
+        if st.st_mode & 0o022:
+            raise PolicyError(f'{label} must not be group or world writable')
+        if st.st_size > MAX_CONFIG_BYTES:
+            raise PolicyError(f'{label} exceeds maximum size')
+        with os.fdopen(fd, 'rb') as f:
+            fd = -1
+            raw_bytes = f.read(MAX_CONFIG_BYTES + 1)
+        if len(raw_bytes) > MAX_CONFIG_BYTES:
+            raise PolicyError(f'{label} exceeds maximum size')
+        try:
+            return json.loads(raw_bytes.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise PolicyError(f'{label} is invalid JSON')
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def load_projects():
+    check_state_dir()
+    raw = read_config(ROOT/'projects.json', 'projects.json')
+    if raw is _MISSING:
+        return {}
+    if not isinstance(raw, dict):
+        raise PolicyError('projects.json must be a JSON object')
+    if 'desk' in raw:
+        raise PolicyError('projects.json cannot override reserved alias desk')
+    return raw
+
+
+def load_editable():
+    check_state_dir()
+    raw = read_config(ROOT/'editable.json', 'editable.json')
+    if raw is _MISSING:
+        return None
+    if not isinstance(raw, list):
+        raise PolicyError('editable.json must be a JSON array')
+    return {x for x in raw if isinstance(x, str) and x != 'desk' and re.fullmatch(SAFE, x)}
+
+
+def validate_desk_dir():
+    root_dir = check_state_dir()
+    desk = ROOT/'desk'
+    try:
+        st = os.lstat(desk)
+    except FileNotFoundError:
+        desk.mkdir(mode=0o700, exist_ok=True)
+        st = os.lstat(desk)
+    except OSError:
+        raise PolicyError('desk directory unavailable')
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise PolicyError('desk directory must be a real directory')
+    if st.st_uid != os.getuid():
+        raise PolicyError('desk directory must be owned by current user')
+    try:
+        resolved = desk.resolve(strict=True)
+        resolved_st = os.stat(resolved)
+    except OSError:
+        raise PolicyError('desk directory unavailable')
+    if resolved != root_dir/'desk' or (resolved_st.st_dev, resolved_st.st_ino) != (st.st_dev, st.st_ino):
+        raise PolicyError('desk directory outside allowed scope')
+    if not os.access(resolved, os.R_OK | os.X_OK):
+        raise PolicyError('desk directory unavailable')
+    return resolved, resolved_st
+
+
+def validate_project_path(raw_path, require_write=False):
+    root_dir = check_state_dir()
+    if not isinstance(raw_path, str) or not raw_path or '\0' in raw_path:
+        raise PolicyError('invalid project path')
+    path = Path(raw_path)
+    if not path.is_absolute():
+        raise PolicyError('project path must be absolute')
+    if '..' in path.parts:
+        raise PolicyError('project path must not contain parent traversal')
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        raise PolicyError('project unavailable')
+    if stat.S_ISLNK(lst.st_mode):
+        raise PolicyError('project path must not be a symlink')
+    if not stat.S_ISDIR(lst.st_mode):
+        raise PolicyError('project unavailable')
+    try:
+        resolved = path.resolve(strict=True)
+        st = os.stat(resolved)
+    except OSError:
+        raise PolicyError('project unavailable')
+    if not stat.S_ISDIR(st.st_mode):
+        raise PolicyError('project unavailable')
+    home_dir = Path.home().resolve()
+    node_dir = Path(__file__).resolve().parent
+    if resolved == Path(resolved.anchor) or resolved == home_dir:
+        raise PolicyError('project path outside allowed scope')
+    if _is_same_or_within(resolved, root_dir) or _is_same_or_within(root_dir, resolved):
+        raise PolicyError('project path outside allowed scope')
+    if _is_same_or_within(resolved, node_dir) or _is_same_or_within(node_dir, resolved):
+        raise PolicyError('project path outside allowed scope')
+    need = os.R_OK | os.X_OK | (os.W_OK if require_write else 0)
+    if not os.access(resolved, need):
+        raise PolicyError('project directory not writable' if require_write else 'project unavailable')
+    return resolved, st
+
+
 def project_edit(registered):
     names = [k for k in registered if isinstance(k, str) and re.fullmatch(SAFE, k)]
-    allow = ROOT/'editable.json'
-    if not allow.exists():
-        return {k: False for k in names}
-    if allow.is_symlink() or not allow.is_file():
-        return {}
     try:
-        raw = read(allow)
-    except (OSError, ValueError):
+        allowed = load_editable()
+    except PolicyError:
         return {}
-    if not isinstance(raw, list):
-        return {}
-    allowed = {x for x in raw if isinstance(x, str)}
+    if allowed is None:
+        return {k: False for k in names}
     return {k: (k != 'desk' and k in allowed) for k in names}
 
 
@@ -110,7 +252,16 @@ def inventory():
                     processes[name] += 1
         except OSError:
             pass
-    registered = [k for k in projects() if isinstance(k, str) and re.fullmatch(SAFE, k)]
+    raw_projects = load_projects()
+    registered = ['desk']
+    for k, v in raw_projects.items():
+        if not isinstance(k, str) or not re.fullmatch(SAFE, k):
+            continue
+        try:
+            validate_project_path(v)
+        except PolicyError:
+            continue
+        registered.append(k)
     return dict(agents=[k for k,v in found.items() if v], adapters=sorted(adapters()), processes=processes,
                 projects=registered, editable=project_edit(registered),
                 freeMiB=shutil.disk_usage(ROOT).free//1048576,
@@ -118,22 +269,73 @@ def inventory():
 
 
 def projects():
-    p = ROOT/'projects.json'
-    return dict({'desk':str(ROOT/'desk')}, **(read(p) if p.exists() else {}))
+    return dict({'desk': str(ROOT/'desk')}, **load_projects())
+
+
+def workspace_scope(job):
+    name = job.get('project', 'desk')
+    mode = job.get('mode', 'plan')
+    raw_projects = load_projects()
+    if name == 'desk':
+        if mode == 'edit':
+            raise PolicyError('desk cannot be edited')
+        resolved, st = validate_desk_dir()
+    else:
+        if name not in raw_projects:
+            raise PolicyError('unknown project')
+        resolved, st = validate_project_path(raw_projects[name], require_write=False)
+        if mode == 'edit':
+            allowed = load_editable()
+            if allowed is None or name not in allowed:
+                raise PolicyError('edits not enabled')
+            if not os.access(resolved, os.R_OK | os.W_OK | os.X_OK):
+                raise PolicyError('project directory not writable')
+    return {
+        'project': name,
+        'mode': mode,
+        'cwd': str(resolved),
+        'dev': st.st_dev,
+        'ino': st.st_ino,
+    }
 
 
 def workspace(job):
-    name = job.get('project','desk')
-    if name == 'desk':
-        (ROOT/'desk').mkdir(exist_ok=True)
-    path = Path(projects()[name])
-    if not path.is_absolute() or not path.is_dir():
-        raise ValueError('project unavailable')
-    if job.get('mode')=='edit':
-        allow = ROOT/'editable.json'
-        if name=='desk' or not allow.is_file() or name not in read(allow):
-            raise ValueError('edits not enabled')
-    return path.resolve()
+    return Path(workspace_scope(job)['cwd'])
+
+
+def verify_worker_scope(job, expected_cwd, expected_scope):
+    validate(job)
+    mode = job.get('mode', 'plan')
+    try:
+        current = workspace_scope(job)
+    except PolicyError as exc:
+        if mode == 'edit' and str(exc) == 'edits not enabled':
+            raise PolicyError('edit permission revoked before start')
+        raise
+    if not isinstance(expected_scope, dict):
+        raise PolicyError('missing workspace scope')
+    if (expected_scope.get('project') != current['project']
+            or expected_scope.get('mode') != current['mode']
+            or expected_scope.get('cwd') != current['cwd']
+            or expected_cwd != current['cwd']
+            or expected_scope.get('dev') != current['dev']
+            or expected_scope.get('ino') != current['ino']):
+        raise PolicyError('workspace changed before start')
+    return current
+
+
+def verify_cwd_identity(cwd, scope):
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(cwd, flags)
+    except OSError:
+        raise PolicyError('workspace changed before start')
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (scope['dev'], scope['ino']):
+            raise PolicyError('workspace changed before start')
+    finally:
+        os.close(fd)
 
 
 def command(j, folder):
@@ -211,12 +413,14 @@ def answer(j, folder, out):
     raise ValueError('no final answer')
 
 
-def execute(j, folder, cwd):
+def execute(j, folder, cwd, scope=None):
     if (folder/'cancel').exists():
         return 'cancelled',''
     if j.get('action') == 'health':
         return 'success',json.dumps(inventory())
     args, payload = command(j,folder)
+    if scope is not None:
+        verify_cwd_identity(cwd, scope)
     # Avoid blocking on a full stdin or retaining unbounded agent transcripts.
     tail = bytearray()
     with tempfile.TemporaryFile() as inp:
@@ -298,7 +502,8 @@ def handle(req):
         raise ValueError('op')
     j = req['job']
     validate(j)
-    cwd = workspace(j)
+    scope = workspace_scope(j)
+    cwd = scope['cwd']
     try:
         folder.mkdir()
     except FileExistsError:
@@ -311,7 +516,8 @@ def handle(req):
             write(folder/'result',dict(state='blocked',output='workspace busy'))
             return snapshot(folder)
         with mutex:
-            req['cwd'] = str(cwd)
+            req['cwd'] = cwd
+            req['scope'] = scope
             with tempfile.TemporaryFile() as data:
                 data.write(json.dumps(req).encode())
                 data.seek(0)
@@ -324,7 +530,10 @@ def handle(req):
 def worker(req):
     folder = ROOT/req['id']
     try:
-        state,output = execute(req['job'],folder,req['cwd'])
+        scope = verify_worker_scope(req['job'], req.get('cwd'), req.get('scope'))
+        state,output = execute(req['job'],folder,scope['cwd'],scope)
+    except PolicyError as e:
+        state,output = 'failed','runner rejected: '+str(e)
     except Exception as e:
         state,output = 'failed',type(e).__name__+' (check CLI, login, project or output format)'
     finally:
@@ -337,12 +546,15 @@ if __name__=='__main__':
     if os.getuid()==0:
         sys.exit('runner requires a non-root account')
     os.environ['PATH'] = f"/opt/agents:{Path.home()}/.local/bin:{Path.home()}/.opencode/bin:/usr/local/bin:/usr/bin:/bin"
-    ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if not ROOT.is_symlink():
+        ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
     request = json.load(sys.stdin)
     if sys.argv[1:]==['worker']:
         worker(request)
     else:
         try:
             print(json.dumps(handle(request)))
+        except PolicyError as e:
+            print(json.dumps(dict(state='failed',output='runner rejected: '+str(e))))
         except Exception as e:
             print(json.dumps(dict(state='failed',output='runner rejected: '+type(e).__name__)))
