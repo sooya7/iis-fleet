@@ -55,7 +55,7 @@ python3 fleet.py resume RUN_ID
 
 - **缺省配置与损坏配置区分**：未创建 `projects.json` 时仅启用内置只读 `desk`；未创建 `editable.json` 时所有项目均为只读。若文件存在但不是普通文件、为符号链接、属主不是当前账号、存在同组或其他用户写权限、无法解析为合法 JSON 或顶层类型不符，节点会拒绝执行或关闭编辑授权，不会退回 `home`、`desk` 或放宽权限。
 - **保留别名与目录边界**：内置 `desk` 不可在 `projects.json` 中被覆盖，也不可在 `editable.json` 中开启编辑。项目路径必须为真实存在的绝对目录，不能包含 `..` 或本身为符号链接，且禁止指向根目录 `/`、整个用户目录 `$HOME`、Fleet 节点状态目录 `~/.local/state/iis-fleet` 及其上下级/子目录（含 `desk`、`adapters`），以及 `node.py` 所在运行目录。正常绝对项目目录（如 `/home/dev/work/demo`）不受影响。
-- **启动前再验证**：节点在派发任务与 worker 实际启动 CLI 之间会再次校验项目配置、目录路径与文件系统标识（dev/inode）及编辑授权；若目录在启动前被替换或编辑权限被撤销，任务会直接失败且不会启动 CLI。
+- **启动前再验证与目录 FD 绑定**：节点在派发任务与 worker 实际启动 CLI 之间会再次校验项目配置、目录路径与文件系统标识（dev/inode）及编辑授权，并通过已验证目录文件描述符（`O_DIRECTORY | O_NOFOLLOW` + `fstat` + `fchdir`）切换子进程工作目录且不泄露 FD；若目录在启动前被替换或编辑权限被撤销，任务会直接失败且不会启动 CLI。`inventory` 仅上报当前可用项目（`desk` 不可用时省略），已登记但无写权限的目录保持在 `projects` 中供只读 `plan` 使用且 `editable` 如实标为 `false`。
 - **常见报错修复**：
   - 权限或属主不安全：执行 `chmod 700 ~/.local/state/iis-fleet` 和 `chmod 600 ~/.local/state/iis-fleet/projects.json ~/.local/state/iis-fleet/editable.json`，并确认文件属主为运行节点的普通账号且非符号链接。
   - `projects.json` 格式或保留别名报错：确认顶层为 JSON 对象（`{"demo": "/abs/path"}`），删除其中的 `"desk"` 键并修正非法路径。
