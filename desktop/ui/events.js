@@ -547,6 +547,7 @@ async function action(act, x) {
         "<p>将从主对话和历史检索中移除。已单独保存的记忆会保留。</p>",
         async () => {
           syncDraftFromPrompt()
+          windowReqSeq++
           await api("deleteMessage", { ID: x })
           if (historyView.active) {
             state.messages = state.messages.filter((item) => item.ID !== x)

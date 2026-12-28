@@ -1248,60 +1248,62 @@ def run_history_scale_checks(browser, bin_dir, fleet_dev, screenshot_dir=''):
             expect(p.locator('#historyRows .historyRow[data-arg="0000000000000600"]')).to_have_count(0)
             expect(p.locator('#prompt')).to_have_value(draft_text)
 
-            # 5b. Real-browser delayed /api/messageWindow (around) regressions:
+            # 5b. Real-browser delayed /api/messageWindow (around / newer / older) regressions:
             # Never fake the response; hold the real backend HTTP 200 response and wait deterministically
             # for api() to consume resp.json() + two animation frames (no fixed sleep masking).
-            def install_around_gate(target_id):
-                p.evaluate("""(targetId) => {
-                    window.__origAroundFetch = window.fetch.bind(window)
-                    window.__slowAroundReady = false
-                    window.__slowAroundConsumed = false
-                    window.__releaseSlowAround = null
+            def install_window_gate(mode, target_id=None):
+                p.evaluate("""([mode, targetId]) => {
+                    window.__origWindowFetch = window.fetch.bind(window)
+                    window.__slowWindowReady = false
+                    window.__slowWindowConsumed = false
+                    window.__releaseSlowWindow = null
                     window.fetch = async (url, opts) => {
                         if (url === '/api/messageWindow' && opts && opts.body) {
                             const body = JSON.parse(opts.body)
-                            if (body.Mode === 'around' && body.ID === targetId) {
-                                const resp = await window.__origAroundFetch(url, opts)
+                            const modeOk = body.Mode === mode
+                            const targetOk = !targetId || body.ID === targetId
+                            if (modeOk && targetOk) {
+                                const resp = await window.__origWindowFetch(url, opts)
                                 await new Promise((resolve) => {
-                                    window.__slowAroundReady = true
-                                    window.__releaseSlowAround = resolve
+                                    window.__slowWindowReady = true
+                                    window.__releaseSlowWindow = resolve
                                 })
                                 const origJson = resp.json.bind(resp)
                                 resp.json = async () => {
                                     try {
                                         return await origJson()
                                     } finally {
-                                        window.__slowAroundConsumed = true
+                                        window.__slowWindowConsumed = true
                                     }
                                 }
                                 return resp
                             }
                         }
-                        return window.__origAroundFetch(url, opts)
+                        return window.__origWindowFetch(url, opts)
                     }
-                }""", target_id)
+                }""", [mode, target_id])
 
-            def release_around_gate():
+            def release_window_gate():
                 p.evaluate("""() => {
-                    if (window.__releaseSlowAround) window.__releaseSlowAround()
-                    if (window.__origAroundFetch) window.fetch = window.__origAroundFetch
+                    if (window.__releaseSlowWindow) window.__releaseSlowWindow()
+                    if (window.__origWindowFetch) window.fetch = window.__origWindowFetch
                 }""")
-                p.wait_for_function('() => window.__slowAroundConsumed === true', timeout=3000)
+                p.wait_for_function('() => window.__slowWindowConsumed === true', timeout=3000)
                 p.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
 
             # 5b-i. Click old item -> close history dialog -> switch to Settings -> release real around response:
             # Must NOT yank user from settings (.scroll) to chatView or mutate chat window.
             p.locator('#historySearch').fill('Alpha-Early-Needle')
             expect(p.locator('#historyRows .historyRow[data-arg="0000000000000005"]')).to_have_count(1)
-            install_around_gate('0000000000000005')
+            install_window_gate('around', '0000000000000005')
             p.locator('#historyRows .historyRow[data-arg="0000000000000005"]').click()
-            p.wait_for_function('() => window.__slowAroundReady === true', timeout=3000)
+            p.wait_for_function('() => window.__slowWindowReady === true', timeout=3000)
             p.locator('#dialog [data-act="close"]').click()
             expect(p.locator('#dialog')).not_to_be_visible()
             p.locator('#side .nav[data-arg="settings"]').click()
             expect(p.locator('#view')).to_have_class('scroll')
             expect(p.locator('#config')).to_be_visible()
-            release_around_gate()
+            release_window_gate()
             expect(p.locator('#view')).to_have_class('scroll')
             expect(p.locator('#config')).to_be_visible()
             p.locator('#side .nav[data-arg="chat"]').click()
@@ -1315,12 +1317,12 @@ def run_history_scale_checks(browser, bin_dir, fleet_dev, screenshot_dir=''):
             expect(p.locator('#dialog')).to_be_visible()
             p.locator('#historySearch').fill('ALPHA-LATEST-TAIL')
             expect(p.locator('#historyRows .historyRow[data-arg="0000000000001200"]')).to_have_count(1)
-            install_around_gate('0000000000001200')
+            install_window_gate('around', '0000000000001200')
             p.locator('#historyRows .historyRow[data-arg="0000000000001200"]').click()
-            p.wait_for_function('() => window.__slowAroundReady === true', timeout=3000)
+            p.wait_for_function('() => window.__slowWindowReady === true', timeout=3000)
             p.locator('#historySearch').fill('Alpha-Early-Needle')
             expect(p.locator('#historyRows .historyRow[data-arg="0000000000000005"]')).to_have_count(1)
-            release_around_gate()
+            release_window_gate()
             expect(p.locator('#dialog')).to_be_visible()
             expect(p.locator('#historyRows .historyRow')).to_have_count(1)
             expect(p.locator('#historyRows .historyRow[data-arg="0000000000000005"]')).to_have_count(1)
@@ -1346,16 +1348,34 @@ def run_history_scale_checks(browser, bin_dir, fleet_dev, screenshot_dir=''):
             expect(p.locator('#dialog')).to_be_visible()
             p.locator('#historySearch').fill('ALPHA-LATEST-TAIL')
             expect(p.locator('#historyRows .historyRow[data-arg="0000000000001200"]')).to_have_count(1)
-            install_around_gate('0000000000001200')
+            install_window_gate('around', '0000000000001200')
             p.locator('#historyRows .historyRow[data-arg="0000000000001200"]').click()
-            p.wait_for_function('() => window.__slowAroundReady === true', timeout=3000)
+            p.wait_for_function('() => window.__slowWindowReady === true', timeout=3000)
             p.keyboard.press('Escape')
             expect(p.locator('#dialog')).not_to_be_visible()
-            release_around_gate()
+            release_window_gate()
             expect(p.locator('.historyBar')).to_be_visible()
             assert p.locator('#stream .msg, #stream .event').count()==35
             assert p.locator('#msg-0000000000000005').count()==1
             assert p.locator('#msg-0000000000001200').count()==0
+            expect(p.locator('#prompt')).to_have_value(draft_text)
+
+            # 6c. Delayed newerWindow + switching to Settings must neither hijack Settings nor mutate the historical window.
+            install_window_gate('newer')
+            p.locator('#stream [data-act="newerWindow"]').click()
+            p.wait_for_function('() => window.__slowWindowReady === true', timeout=3000)
+            p.locator('#side .nav[data-arg="settings"]').click()
+            expect(p.locator('#view')).to_have_class('scroll')
+            expect(p.locator('#config')).to_be_visible()
+            release_window_gate()
+            expect(p.locator('#view')).to_have_class('scroll')
+            expect(p.locator('#config')).to_be_visible()
+            p.locator('#side .nav[data-arg="chat"]').click()
+            expect(p.locator('#view')).to_have_class('chatView')
+            expect(p.locator('.historyBar')).to_be_visible()
+            assert p.locator('#stream .msg, #stream .event').count()==35
+            assert p.locator('#msg-0000000000000005').count()==1
+            assert p.locator('#msg-0000000000000075').count()==0
             expect(p.locator('#prompt')).to_have_value(draft_text)
 
             # 7. Step newer and older segments while keeping DOM strictly bounded <= 120 and draft intact.
@@ -1376,8 +1396,17 @@ def run_history_scale_checks(browser, bin_dir, fleet_dev, screenshot_dir=''):
             assert p.locator('#stream .msg, #stream .event').count()<=120
             expect(p.locator('#prompt')).to_have_value(draft_text)
 
-            # 8. Return to latest -> historyBar clears, latest 120 restored, draft preserved, can continue chatting.
+            # 8. Delayed olderWindow invalidated by returning to latest -> historyBar clears, latest 120 restored,
+            # late older response must NOT re-enter history view or pollute latest 120, draft preserved, can continue chatting.
+            p.locator('#stream [data-act="newerWindow"]').click()
+            expect(p.locator('#stream [data-act="olderWindow"]')).to_be_visible()
+            install_window_gate('older')
+            p.locator('#stream [data-act="olderWindow"]').click()
+            p.wait_for_function('() => window.__slowWindowReady === true', timeout=3000)
             p.locator('.historyBar [data-act="latestChat"]').click()
+            expect(p.locator('.historyBar')).to_have_count(0)
+            expect(p.locator('#msg-0000000000001200')).to_be_visible()
+            release_window_gate()
             expect(p.locator('.historyBar')).to_have_count(0)
             expect(p.locator('#msg-0000000000001200')).to_be_visible()
             assert p.locator('#stream .msg, #stream .event').count()==120

@@ -423,8 +423,8 @@ async function send(text) {
   }
   clearTimeout(draftTimer)
   const keep = draft
+  windowReqSeq++
   if (historyView.active) {
-    windowReqSeq++
     await load(true)
   }
   busy = true
