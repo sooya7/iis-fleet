@@ -1,0 +1,5 @@
+{
+  "inspect": {"node":"beta","action":"health"},
+  "diagnose": {"node":"alpha","agent":"agy","prompt":"只根据随附的节点数据，列出能确认的情况和仍未知的情况。不要调用工具。","include":["inspect"],"timeout":120},
+  "review": {"node":"alpha","agent":"claude","prompt":"复核上一步结论，指出其中可能的误判。不要调用工具。","include":["inspect","diagnose"],"timeout":120}
+}

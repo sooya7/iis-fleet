@@ -1,0 +1,5 @@
+{
+  "alpha": {"node":"alpha","action":"health"},
+  "beta": {"node":"beta","action":"health"},
+  "audit": {"node":"beta","agent":"local.audit","prompt":"汇总节点的可用空间、负载和 CLI 数量","include":["alpha","beta"],"timeout":15}
+}

@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.png binary
+desktop/ui/marked.js linguist-vendored
+desktop/ui/purify.js linguist-vendored
+desktop/ui/icons.js linguist-generated

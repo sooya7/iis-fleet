@@ -1,0 +1,139 @@
+"""UI integration on Linux with local fakes only. Build the desktop core first.
+Usage: CHROMIUM=/path/to/chrome FLEET_DEV=/path/to/desktop python3 integration.py
+"""
+import http.server,json,os,pathlib,subprocess,tempfile,threading,time
+from playwright.sync_api import sync_playwright, expect
+from pathlib import Path
+calls=[]
+class Mock(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*args): pass
+    def do_GET(self):
+        assert self.path=='/v1/models'
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"data":[{"id":"fleet-test"}]}')
+    def do_POST(self):
+        assert self.path=='/v1/chat/completions'
+        calls.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+        self.send_response(200)
+        self.send_header('Content-Type','text/event-stream')
+        self.end_headers()
+        for msg in ['**收到**','，已按要求回复。','<img src=x onerror=alert(1)>']:
+            self.wfile.write(('data: '+json.dumps(dict(choices=[dict(delta=dict(content=msg))]))+'\n\n').encode())
+            self.wfile.flush()
+        self.wfile.write(b'data: [DONE]\n\n')
+def run():
+    server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Mock)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    with sync_playwright() as pw,tempfile.TemporaryDirectory() as tmp:
+        browser=pw.chromium.launch(executable_path=os.environ.get('CHROMIUM','/tmp/chromium'),args=['--no-sandbox'])
+        errors=[]
+        bin_dir=Path(tmp)/"bin"
+        bin_dir.mkdir()
+        for app in ("codex","agy","opencode","claude"):
+            target=bin_dir/app
+            target.write_text("#!/bin/sh\necho test-version\n")
+            target.chmod(0o700)
+        env=dict(os.environ,FLEET_TEST_DIR=tmp,PATH=str(bin_dir)+":"+os.environ['PATH'])
+        def boot():
+            global p,proc
+            proc=subprocess.Popen([os.environ.get('FLEET_DEV','/tmp/fleet-dev')],env=env,stdout=subprocess.PIPE,text=True)
+            url=proc.stdout.readline().strip()
+            p=browser.new_page(viewport={'width':1320,'height':820})
+            p.set_default_timeout(4000)
+            p.on('pageerror',lambda e:errors.append(str(e)))
+            p.goto(url)
+            p.locator('#prompt').wait_for()
+        def stop():
+            p.close()
+            proc.terminate();proc.wait(5)
+        def click(k,root=''):
+            p.locator(root+' [data-act="'+k+'"]').first.click()
+        def go(tab):
+            p.locator('#side .nav[data-arg="'+tab+'"]').click()
+        def chat(text):
+            p.locator('#prompt').fill(text);p.locator('#prompt').press('Enter')
+            expect(p.locator('[data-act=send]')).to_be_visible(timeout=5000)
+            p.wait_for_timeout(180)
+        try:
+            boot()
+            chat('记住：我喜欢鲈鱼')
+            expect(p.locator('#rail')).to_contain_text('我喜欢鲈鱼')
+            chat('/状态')
+            expect(p.locator('#stream')).to_contain_text('本机')
+            go('memory');click('memEdit','#memCards');p.locator('#memoryText').fill('我喜欢红烧鲈鱼');click('saveMemo')
+            expect(p.locator('#memCards')).to_contain_text('我喜欢红烧鲈鱼')
+            go('settings')
+            p.locator('[name=Base]').fill('http://127.0.0.1:'+str(server.server_port)+'/v1')
+            p.locator('[name=Chat]').select_option('api')
+            click('models')
+            click('pickModel')
+            expect(p.locator('[name=Model]')).to_have_value('fleet-test'); p.wait_for_timeout(180)
+            go('chat')
+            chat('我爱吃什么鱼？')
+            expect(p.locator('.msg .bubble strong').last).to_have_text('收到')
+            assert not p.locator('.bubble img').count()
+            assert '红烧鲈鱼' in calls[-1]['messages'][0]['content']
+            p.locator('#prompt').fill('重启后还在的草稿')
+            p.wait_for_timeout(450);stop();boot()
+            expect(p.locator('#prompt')).to_have_value('重启后还在的草稿')
+            expect(p.locator('#stream')).to_contain_text('我爱吃什么鱼')
+            chat('这次是接着聊吗')
+            assert '我爱吃什么鱼' in json.dumps(calls[-1],ensure_ascii=False)
+            click('history');p.locator('#historySearch').fill('鱼')
+            click('jump');expect(p.locator('#dialog')).not_to_be_visible()
+            p.screenshot(path=tmp+'/chat.png')
+            p.locator('#prompt').fill('@local/agy 按原文检查此次改动')
+            p.locator('#prompt').press('Enter')
+            expect(p.locator('[name=Prompt]')).to_have_value('按原文检查此次改动')
+            assert len(calls)==2,'quick routing called model'
+            go('hosts');click('addProject')
+            work=Path(tmp).parent/('project-'+Path(tmp).name)
+            work.mkdir()
+            p.locator('[name=ProjectName]').fill('my-work')
+            p.locator('[name=Path]').fill(str(work));click('saveProject')
+            expect(p.locator('.projectList')).to_contain_text('my-work')
+            click('dropProject');click('confirm')
+            expect(p.locator('.projectList')).not_to_contain_text('my-work')
+            work.rmdir()
+            click('health')
+            click('addStep');p.locator('[data-step="1"] [name=Action]').select_option('health')
+            p.locator('[name=dep0]').select_option('after')
+            click('saveTemplate')
+            expect(p.locator('#toast')).to_have_text('已保存为模板')
+            click('review');click('confirm')
+            expect(p.locator('dialog')).to_contain_text('已完成',timeout=6500)
+            click('resultChat');expect(p.locator('#prompt')).to_have_value(__import__('re').compile('请帮我看一下'))
+            go('runs');click('detail','#runRows');click('reuse')
+            assert p.locator('.step').count()==2
+            p.locator('#loopYes').check();click('review')
+            expect(p.locator('dialog')).to_contain_text('共 2 轮')
+            click('confirm')
+            expect(p.locator('.cycle')).to_contain_text('1 / 2',timeout=6000)
+            click('stopLoop');click('confirm')
+            expect(p.locator('.cycle')).to_contain_text('已取消',timeout=5000)
+            go('settings')
+            p.locator('[name=Theme]').select_option('dark');click('saveSettings')
+            expect(p.locator('html')).to_have_attribute('data-theme','dark')
+            go('memory');click('forget','#memCards');click('confirm')
+            expect(p.locator('#memCards')).to_contain_text('还没有长期记忆')
+            go('settings');click('diagnose')
+            expect(p.locator('dialog')).to_contain_text('test-version')
+            click('close');click('export');click('confirm');expect(p.locator('dialog')).to_contain_text('导出完成')
+            click('close')
+            assert len(list(Path(tmp).glob('Fleet-*.json')))==1
+            for w,h in [(840,580),(1280,780),(1920,1080)]:
+                p.set_viewport_size(dict(width=w,height=h))
+                for tab in ['chat','hosts','settings','memory','build','runs']:
+                    go(tab)
+                    assert p.locator('#view').evaluate('v=>v.scrollWidth<=v.clientWidth+1'),(w,tab)
+            assert not errors,errors
+            print('PASS · 2 boots, memory + draft persistence, local commands, streaming, recall, history, output filtering, templates, two-step workflow, results, export, theme, 3 sizes, project scopes, agent shortcut, loop stop, diagnostics')
+        except Exception:
+            print(errors,p.locator('body').inner_text()[-800:])
+            p.screenshot(path='/tmp/failure.png')
+            raise
+        finally:
+            stop();browser.close();server.shutdown()
+if __name__=='__main__':run()
+

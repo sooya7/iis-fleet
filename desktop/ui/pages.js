@@ -1,0 +1,431 @@
+function field(name, label, value = "", extra = "", note = "") {
+  return `<label class="field">${label}<input name="${name}" value="${esc(value)}" ${extra}>${note ? `<small>${esc(note)}</small>` : ""}</label>`
+}
+const select = (name, label, options, v) =>
+  `<label class="field">${label}<select name="${name}">${opts(options, v)}</select></label>`
+function toggle(name, label, value, help = "") {
+  return `<label class="switch"><span>${label}${help ? `<small>${help}</small>` : ""}</span><input type="checkbox" name="${name}" ${value ? "checked" : ""}></label>`
+}
+const title = (s, desc, ic) =>
+  `<div class="blockTitle"><i class="box">${ico(ic, 19)}</i><div><h2>${s}</h2><p>${desc}</p></div></div>`
+function settingsPage() {
+  const s = state.config
+  return `<form id="config" autocomplete="off">
+ <section class="panel">${title("聊天与模型", "聊天记录保留在这台电脑上，切换服务后继续同一段对话。", "message-circle")}
+ <div class="grid two">${select(
+   "Chat",
+   "聊天方式",
+   [
+     ["guide", "仅本地指令"],
+     ["api", "OpenAI 兼容接口"],
+     ["local", "本机 Agent"],
+   ],
+   s.Chat,
+ )}
+ ${select(
+   "LocalAgent",
+   "本机聊天 Agent",
+   Object.entries(agents).map(([k, v]) => [
+     k,
+     v + (state.nodes.local.agents.includes(k) ? "" : " · 未检测到"),
+   ]),
+   s.LocalAgent,
+ )}</div>
+ <div class="grid two">${field("Base", "接口根地址", s.Base, 'placeholder="https://你的网关/v1" spellcheck="false"') + field("Key", "API 密钥", "", 'type="password" autocomplete="new-password" placeholder="' + (s.HasKey ? "已保存 · 留空不变" : "可留空 · Windows 用户保护") + '"')}</div>
+ <div class="grid two">${field("Model", "模型 ID", s.Model, 'placeholder="手动填写或拉取后选择" list="modelList"')}<div class="row end">${btn("models", "refresh-cw", "保存接口并拉取模型", "soft")}</div></div>
+ <datalist id="modelList">${opts(lastModelList, "")}</datalist>
+ ${s.HasKey ? toggle("Remove", "清除已保存的密钥", false) : ""}
+ <label class="field">助理偏好<textarea name="Persona" rows="3" maxlength="3500">${esc(s.Persona)}</textarea></label>
+ <div class="grid two">${field("Recent", "带入最近消息条数", s.Recent, 'type="number" min="2" max="64"')}${select(
+   "Theme",
+   "外观",
+   [
+     ["light", "浅色"],
+     ["dark", "深色"],
+   ],
+   s.Theme,
+ )}</div>
+ ${toggle("Recall", "使用长期记忆", s.Recall, "取置顶和相关记忆及早期对话片段，最多 8 条、3000 字。")}
+ ${toggle("ShareStatus", "让助理看见任务和节点", s.ShareStatus, "发送最近任务标题、状态及节点快照。聊天可以提出流程草案，需要你确认执行。")}</section>
+ <section class="panel">${title("连接控制端", "使用 Windows OpenSSH 的既有登录配置，不在应用中保存 SSH 私钥。", "server")}
+ ${field("Alias", "控制端 SSH 别名或 user@host", s.Alias, 'list="aliasList" placeholder="选择或输入已有的别名"', "仅支持已经验证主机指纹、可免交互连接的账号。")}
+ <datalist id="aliasList">${opts(state.aliases || [], "")}</datalist>
+ <div class="row spread"><small>OpenSSH · ${state.nodes.local.ssh ? "已检测到" : "未检测到"}</small>${btn("connect", "plug", "保存并测试连接", "soft")}</div></section>
+ <section class="panel">${title("常驻与数据", "本地数据目录 · " + esc(state.dir), "database")}
+ ${toggle("Tray", "关闭窗口后留在托盘", s.Tray, "通过托盘图标右键菜单彻底退出。")}
+ ${toggle("Startup", "登录 Windows 时启动", s.Startup, "仅为当前 Windows 账号启用。")}
+ <div class="row footRow">${btn("export", "download", "导出对话、记忆和模板", "soft") + btn("folder", "folder-open", "打开数据目录", "soft") + btn("diagnose", "activity", "运行本机自检", "soft")}</div>
+ <small>本机记录和导出文件包含明文内容，导出时不包含接口密钥。</small></section>
+ <div class="row right">${btn("saveSettings", "check", "保存设置", "primary")}</div></form>`
+}
+async function saveSettings(fetchModels = false) {
+  const f = $("#config"),
+    form = new FormData(f),
+    c = { ...state.config }
+  for (const n of ["Alias", "Base", "Model", "Chat", "Persona", "Theme", "LocalAgent"]) c[n] = form.get(n)
+  for (const n of ["Recall", "ShareStatus", "Tray", "Startup"]) c[n] = form.has(n)
+  c.Recent = Number(form.get("Recent"))
+  let next = c.Chat
+  if (fetchModels && c.Chat === "api" && !c.Model) c.Chat = "guide"
+  await api("configure", { Config: c, Key: form.get("Key"), Remove: form.has("Remove") })
+  await load()
+  if (tab === "settings") render()
+  if (fetchModels) {
+    lastModelList = await api("models")
+    if (tab !== "settings") return
+    $("#modelList").innerHTML = opts(lastModelList, "")
+    $("#config [name=Chat]").value = next
+    modal(
+      "选择模型",
+      `<input id="modelFilter" class="full" placeholder="搜索 ${lastModelList.length} 个模型"><div id="available"></div>`,
+    )
+    modelChoices("")
+  } else toast("设置已保存")
+}
+function modelChoices(q) {
+  $("#available").innerHTML =
+    lastModelList
+      .filter((x) => x.toLowerCase().includes(q.toLowerCase()))
+      .slice(0, 300)
+      .map((x) => btn("pickModel", "bot", x, "cardButton", x))
+      .join("") || "<p>没有找到模型</p>"
+}
+function hostPage() {
+  return `<div class="banner">${ico("network", 20)}<span>${state.synced ? "最近同步于 " + date(state.synced) + " · 状态为上次查询结果。" : "本机检测已完成。连接控制端后，这里会显示远端节点。"}</span>${btn("go", "settings-2", "连接设置", "quiet", "settings")}</div>
+ ${projectSection()}<div class="grid hosts">${Object.entries(state.nodes)
+   .sort(([k]) => (k === "local" ? -1 : 1))
+   .map(([k, n]) => {
+     const local = k === "local",
+       aa = activeModels(n)
+     return `<section class="panel"><div class="hostTop"><i class="box">${ico(local ? "monitor" : "server", 22)}</i><div><h2>${esc(nodeName(k))}</h2><small>${esc(k)}</small></div><div class="push"></div>${badge(n.state ? "uncertain" : local ? "本机" : "已采集")}</div>
+ <div class="stats">${local ? `<span>平台<b>${esc(n.os)} · ${esc(n.arch)}</b></span><span>逻辑核心<b>${n.cores}</b></span>` : `<span>可用磁盘<b>${n.freeMiB != null ? (n.freeMiB / 1024).toFixed(1) + " GB" : "—"}</b></span><span>1 分钟负载<b>${n.load1 ?? "—"}</b></span>`}</div>
+ <div class="sub">Agent 与适配器 <small>${aa.length}</small></div>
+ ${
+   aa
+     .map(
+       (
+         v,
+       ) => `<div class="agentRow">${ico("terminal", 16)}<b>${esc(agentName(v))}</b><small>${n.processes?.[v] != null ? n.processes[v] + " 进程" : ""}</small><div class="push"></div>${v.startsWith("local.") ? "" : btn("version", "flask-conical", "", "icon small", k + "|" + v, "检查版本")}
+ ${btn("dispatch", "arrow-up-right", "", "icon small", k + "|" + v, "编排任务")}</div>`,
+     )
+     .join("") || "<p>未检测到支持的原生 Agent。</p>"
+ }
+ <div class="row spread footRow"><small>项目 · ${esc((n.projects || []).join("、"))}</small>${btn("health", "activity", "检查状态", "soft", k)}</div>
+ </section>`
+   })
+   .join("")}</div>`
+}
+const searchBox = (id, v, placeholder) =>
+  `<div class="search">${ico("search", 16)}<input id="${id}" placeholder="${placeholder}" value="${esc(v)}"></div>`
+function memoryPage() {
+  return `<div class="banner">${ico("brain")}<span>${state.config.Recall ? "记忆检索已开启。置顶内容优先，其余按相关性选取。" : "自动检索已关闭，已保存的记录仍可查看。"}</span>${btn("go", "settings-2", "设置", "quiet", "settings")}</div>
+ <div class="row spread">${searchBox("memSearch", memTerm, "查找长期记忆")}<small>${state.memory.length} 条记忆</small></div><div id="memCards" class="grid hosts">${memCards()}</div>`
+}
+function memCards() {
+  return (
+    state.memory
+      .filter((m) => m.Text.toLowerCase().includes(memTerm.toLowerCase()))
+      .sort((a, b) => Number(b.Pinned) - Number(a.Pinned) || b.At - a.At)
+      .map(
+        (m) =>
+          `<section class="panel memo"><div class="row">${ico(m.Pinned ? "pin" : "bookmark", 16)}<small>${m.Pinned ? "置顶 · " : ""}${date(m.At)}</small><div class="push"></div>${btn("togglePin", m.Pinned ? "pin-off" : "pin", "", "icon small", m.ID, "切换置顶") + btn("memEdit", "pencil", "", "icon small", m.ID, "修改") + btn("forget", "trash-2", "", "icon small", m.ID, "删除")}</div><div class="pre">${esc(m.Text)}</div></section>`,
+      )
+      .join("") ||
+    empty(
+      "notebook-tabs",
+      memTerm ? "没有匹配的记忆" : "还没有长期记忆",
+      "在主对话中输入「记住：」加上一句话，或者直接添加。",
+    )
+  )
+}
+function empty(ic, h, p) {
+  return `<div class="empty"><i class="box">${ico(ic, 23)}</i><h2>${h}</h2><p>${p}</p></div>`
+}
+let editing = ""
+function editMemo(m = {}) {
+  editing = m.ID || ""
+  modal(
+    editing ? "编辑记忆" : "添加记忆",
+    `<textarea id="memoryText" class="full" rows="6" maxlength="2000" placeholder="写下偏好、项目约定或想记住的事…">${esc(m.Text)}</textarea>${toggle("Pinned", "优先带入对话", m.Pinned ?? true)}`,
+    btn("close", "", "取消", "soft") + btn("saveMemo", "check", "保存", "primary"),
+  )
+  $("#memoryText").focus()
+}
+async function historyBox() {
+  allMessages = await api("history")
+  modal("查找聊天记录", searchBox("historySearch", "", "搜索整个会话") + '<div id="historyRows"></div>')
+  historyRows("")
+  $("#historySearch").focus()
+}
+function historyRows(q) {
+  $("#historyRows").innerHTML =
+    allMessages
+      .filter((m) => m.Text.toLowerCase().includes(q.toLowerCase()))
+      .reverse()
+      .slice(0, 150)
+      .map(
+        (m) =>
+          `<button class="historyRow" data-act="jump" data-arg="${m.ID}"><small>${m.Role === "user" ? "我" : "Fleet"} · ${date(m.At)}</small><span>${esc(m.Text.slice(0, 220))}</span></button>`,
+      )
+      .join("") || "<p>暂无匹配的消息</p>"
+}
+
+function nextStep(node = "local", agent = "", action = "ask", text = "") {
+  return {
+    Name: "s1",
+    Node: node,
+    Action: action,
+    Agent: agent || activeModels(state.nodes[node])[0] || "",
+    Project: "desk",
+    Model: "",
+    Mode: "plan",
+    Timeout: 900,
+    Prompt: text,
+    After: [],
+    Include: [],
+  }
+}
+function newJob(steps = [nextStep()], title = "") {
+  job = { ID: uuid(), Title: title, Steps: structuredClone(steps) }
+  go("build")
+}
+function builder() {
+  if (!job) job = { ID: uuid(), Title: "", Steps: [nextStep()] }
+  return `<div class="buildHead"><input id="jobTitle" placeholder="给这个流程起个名字" maxlength="100" value="${esc(job.Title)}"><small>${job.Steps.length} 个步骤 · ${job.Steps.some((s) => s.Node === "local") ? "桌面端依次执行，运行期间请保留托盘" : "交给控制端调度，无依赖的步骤可并行"}</small></div>
+ <div id="steps">${job.Steps.map(stepForm).join("")}</div>${repeatBox()}
+ <div class="row footRow">${btn("addStep", "plus", "添加步骤", "soft") + btn("saveTemplate", "bookmark-plus", "保存模板", "quiet")}<div class="push"></div>${btn("review", "play", "检查并派发", "primary")}</div>`
+}
+function stepForm(s, i) {
+  const all = activeModels(state.nodes[s.Node]).filter(
+    (a) => s.Action !== "version" || !a.startsWith("local."),
+  )
+  let projects = state.nodes[s.Node]?.projects || ["desk"],
+    ask = s.Action === "ask"
+  const nodeOptions = Object.keys(state.nodes).map((k) => [k, nodeName(k)])
+  if (!Object.hasOwn(state.nodes, s.Node)) nodeOptions.unshift([s.Node, s.Node + " · 未连接"])
+  if (!projects.includes(s.Project)) projects = [[s.Project, s.Project + " · 目录不可用"], ...projects]
+  let prev = job.Steps.slice(0, i)
+  return `<section class="panel step" data-step="${i}">
+ <div class="row"><span class="num">${i + 1}</span><h2>步骤 ${i + 1}</h2><div class="push"></div>${i > 0 ? btn("up", "arrow-up", "", "icon small", i, "上移") : ""}${btn("cloneStep", "copy", "", "icon small", i, "复制步骤")}${job.Steps.length > 1 ? btn("removeStep", "trash-2", "", "icon small", i, "移除步骤") : ""}</div>
+ <div class="grid three">${select("Node", "节点", nodeOptions, s.Node)}
+ ${select(
+   "Action",
+   "操作",
+   [
+     ["ask", "交给 Agent"],
+     ["health", "检查节点状态"],
+     ["version", "检查 CLI 版本"],
+   ],
+   s.Action,
+ )}
+ ${s.Action === "health" ? '<div class="tip">不调用模型</div>' : select("Agent", "Agent", [["", "选择已检测的 Agent"], ...all.map((k) => [k, agentName(k)])], s.Agent)}</div>
+ ${
+   ask
+     ? `<label class="field">任务指令<textarea name="Prompt" rows="4" maxlength="32768" placeholder="原文交给指定的 Agent">${esc(s.Prompt)}</textarea></label>
+ <div class="grid three">${select("Project", "工作目录", projects, s.Project)}
+ ${field("Model", "指定模型", s.Model, 'placeholder="沿用 Agent 默认" ' + (s.Agent.startsWith("local.") ? "disabled" : ""))}
+ ${select("Mode", "权限模式", [["plan", "分析 / 计划"], ...(canEdit(s.Node, s.Project) && !s.Agent.startsWith("local.") ? [["edit", "允许编辑"]] : [])], s.Mode)}</div>`
+     : ""
+ }
+ <div class="deps">${field("Timeout", "超时（秒）", s.Timeout, 'type="number" min="1" max="14400"')}
+ ${prev.map((v, k) => select("dep" + k, "与步骤 " + (k + 1) + " 的关系", [["", "独立"], ["after", "等待完成"], ...(ask ? [["include", "等待并传入结果"]] : [])], s.Include?.includes(v.Name) ? "include" : s.After?.includes(v.Name) ? "after" : "")).join("")}</div>
+ </section>`
+}
+function readSteps() {
+  if (tab !== "build") return
+  job.Title = $("#jobTitle").value
+  readLoop()
+  $$(".step").forEach((el, i) => {
+    const s = job.Steps[i]
+    const val = (n, f = "") => el.querySelector('[name="' + n + '"]')?.value ?? f
+    const node = val("Node"),
+      action = val("Action")
+    const avail = activeModels(state.nodes[node]).filter(
+      (a) => action !== "version" || !a.startsWith("local."),
+    )
+    let ag = val("Agent")
+    if (!avail.includes(ag) && (node !== s.Node || action !== s.Action)) ag = avail[0] || ""
+    const moved = node !== s.Node
+    s.Node = node
+    s.Action = action
+    s.Agent = action === "health" ? "" : ag
+    s.Prompt = action === "ask" ? val("Prompt", s.Prompt) : ""
+    s.Timeout = Number(val("Timeout"))
+    s.Project = action === "ask" && !moved ? val("Project", "desk") : "desk"
+    s.Mode = !canEdit(s.Node, s.Project) || ag.startsWith("local.") ? "plan" : val("Mode", "plan")
+    s.Model = action === "ask" && !ag.startsWith("local.") ? val("Model") : ""
+    s.After = []
+    s.Include = []
+    for (let j = 0; j < i; j++) {
+      let k = val("dep" + j)
+      if (k === "after") s.After.push(job.Steps[j].Name)
+      if (k === "include" && action === "ask") s.Include.push(job.Steps[j].Name)
+    }
+  })
+}
+function reindex() {
+  const map = Object.create(null)
+  job.Steps.forEach((s, i) => (map[s.Name] = "s" + (i + 1)))
+  job.Steps.forEach((s, i) => {
+    s.Name = "s" + (i + 1)
+    for (let k of ["After", "Include"])
+      s[k] = (s[k] || []).map((n) => map[n]).filter((n) => n && Number(n.slice(1)) <= i)
+  })
+}
+function validateJob() {
+  readSteps()
+  const missing = job.Steps.find(
+    (s) =>
+      !Object.hasOwn(state.nodes, s.Node) ||
+      (s.Action !== "health" && !state.nodes[s.Node].projects?.includes(s.Project)) ||
+      (s.Action !== "health" && (!s.Agent || !activeModels(state.nodes[s.Node]).includes(s.Agent))) ||
+      (s.Action === "ask" && !s.Prompt.trim()) ||
+      s.Timeout < 1 ||
+      s.Timeout > 14400,
+  )
+  if (missing) throw Error("请核对步骤 " + missing.Name + " 的节点、Agent、超时与指令")
+  if (!job.Title.trim())
+    job.Title =
+      job.Steps[0].Action === "health"
+        ? "节点状态检查"
+        : job.Steps[0].Action === "version"
+          ? "CLI 版本检查"
+          : job.Steps[0].Prompt.trim().slice(0, 34)
+}
+function reviewJob() {
+  validateJob()
+  const rows =
+    loopWarning() +
+    job.Steps.map(
+      (
+        s,
+        i,
+      ) => `<div class="review"><b>${i + 1} · ${esc(nodeName(s.Node))} / ${esc(s.Agent ? agentName(s.Agent) : "状态检查")} · ${esc(s.Project)}</b>
+ <small>${s.Action === "ask" ? esc(s.Model || "默认模型") + " · " + (s.Mode === "edit" ? "已允许编辑" : "计划模式") : s.Action === "health" ? "节点状态" : "CLI 版本"} · ${s.Timeout} 秒</small>
+ ${s.After.length ? `<small>等待 ${esc(s.After.join("、"))}</small>` : ""}
+ ${s.Include.length ? `<small>传入 ${esc(s.Include.join("、"))} 的文本结果</small>` : ""}
+ ${s.Action === "ask" ? `<div class="pre">${esc(s.Prompt)}</div>` : ""}</div>`,
+    ).join("")
+  confirmIt(
+    "确认派发 · " + job.Title,
+    rows +
+      `<p>${job.Steps.some((s) => s.Action === "ask" && !s.Agent.startsWith("local.")) ? "Agent 可能消耗模型额度，请核对节点和指令。" : "流程中没有内置模型请求。"}</p>`,
+    async () => {
+      if (submitting) return
+      submitting = true
+      try {
+        const repeat = job.repeat
+        const id = await api(repeat ? "loop" : "start", {
+          Run: job,
+          Rounds: job.rounds || 2,
+          Minutes: job.every || 10,
+          Carry: !!job.carry,
+        })
+        job = null
+        await load()
+        go("runs")
+        if (!repeat) detail(id)
+      } finally {
+        submitting = false
+      }
+    },
+    "确认执行",
+  )
+}
+function templates() {
+  modal(
+    "流程模板",
+    `<div class="choices">
+ ${btn("inspectAll", "activity", "检查所有已连接节点", "cardButton")}
+ ${btn("versions", "terminal", "核对本机 Agent 版本", "cardButton")}
+ ${state.nodes.beta?.adapters?.includes("local.audit") && state.nodes.alpha ? btn("handoff", "network", "跨机汇总", "cardButton") : ""}
+ </div><h3>我的模板</h3>${state.templates.map((t) => `<div class="row">${btn("useTemplate", "workflow", t.Title, "cardButton", t.ID) + btn("dropTemplate", "trash-2", "", "icon", t.ID, "删除模板")}</div>`).join("") || "<p>在编排页面保存常用步骤，下次可以直接复用。</p>"}`,
+  )
+}
+function runPage() {
+  return `<div class="row spread">${searchBox("runSearch", taskSearch, "按标题或任务编号查找")}
+ <select id="filter">${opts(
+   [
+     ["all", "全部状态"],
+     ["running", "执行中"],
+     ["success", "已完成"],
+     ["failed", "异常或取消"],
+     ["uncertain", "待核对"],
+   ],
+   filter,
+ )}</select></div><div id="runRows">${runRows()}</div>`
+}
+function runRows() {
+  const matches = (r) =>
+    (filter === "all" ||
+      filter === r.State ||
+      (filter === "failed" && ["cancelled", "timeout", "blocked"].includes(r.State))) &&
+    (r.Title + " " + r.ID + " " + r.Remote).toLowerCase().includes(taskSearch.toLowerCase())
+  const rows = state.runs.filter(matches)
+  const old = (state.remote || []).filter(
+    (x) =>
+      !state.runs.some((r) => r.Remote === x.Run) &&
+      matches({ State: aggregate(x.Steps), Title: Object.keys(x.Steps).join(" "), ID: x.Run }),
+  )
+  return `${loopRows()}<h3>桌面端任务 · ${rows.length}</h3>${rows.map((r) => runRow(r, false)).join("") || empty("list-checks", "暂无匹配任务", "可以从任务编排开始，或者刷新节点查看控制端上的记录。")}
+ ${old.length ? `<h3>控制端上的其他任务 · 上次同步</h3>${old.map((r) => runRow({ ID: r.Run, Title: Object.keys(r.Steps).join(" → "), State: aggregate(r.Steps), Results: r.Steps, At: Math.max(...Object.values(r.Steps).map((s) => s.Started)) * 1000 }, true)).join("")}` : ""}`
+}
+function aggregate(rows) {
+  let states = Object.values(rows).map((s) => s.State)
+  return (
+    ["uncertain", "running", "sending", "failed", "blocked", "timeout", "cancelled", "queued"].find((x) =>
+      states.includes(x),
+    ) || "success"
+  )
+}
+function runRow(r, remote) {
+  let list = Object.values(r.Results)
+  return `<button class="runRow" data-act="${remote ? "remoteDetail" : "detail"}" data-arg="${esc(r.ID)}"><i class="box">${ico(remote ? "cloud" : "workflow")}</i><div><b>${esc(r.Title)}</b><small>${date(r.At)} · ${esc(r.ID.slice(0, 8))} · ${list.filter((s) => s.State === "success").length}/${list.length} 步</small></div><div class="push"></div>${badge(r.State)}${ico("chevron-right", 16)}</button>`
+}
+function detail(id) {
+  const r = state.runs.find((x) => x.ID === id)
+  if (!r) return
+  currentRun = id
+  const scroll = $("#dialog .dialogBody")?.scrollTop || 0
+  const body = `<div class="row spread">${badge(r.State)}<small>${date(r.At)} · ${r.ID.slice(0, 8)}</small></div>
+ ${r.Remote ? `<p>控制端回执 · ${esc(r.Remote)}</p>` : ""}
+ ${r.Error ? `<p class="warn">${esc(r.Error)}</p>` : ""}
+ ${r.Steps.map((s, i) => resultRow(s.Name, r.Results[s.Name], s)).join("")}`
+  modal(
+    r.Title,
+    body,
+    btn("reuse", "copy", "复用流程", "soft", r.ID) +
+      btn("resultChat", "message-circle", "带回对话", "soft", r.ID) +
+      (r.State === "running"
+        ? btn("cancel", "square", "取消执行", "danger", id)
+        : r.State === "uncertain" && r.Steps.every((s) => s.Node !== "local")
+          ? btn("resume", "refresh-cw", "核对并恢复", "primary", id)
+          : r.State !== "uncertain"
+            ? btn("deleteRun", "trash-2", "", "icon", id, "删除本地记录")
+            : ""),
+    true,
+  )
+  $("#dialog").dataset.run = id
+  $("#dialog .dialogBody").scrollTop = scroll
+}
+function resultRow(name, v, s) {
+  return `<div class="review"><div class="row spread"><b>${esc(name)} · ${esc(nodeName(v?.Node || s?.Node))} / ${esc(agentName(v?.Agent || s?.Agent || "状态检查"))}</b>${badge(v?.State || "queued")}</div>
+ ${s?.Prompt ? `<details><summary>原始指令</summary><div class="pre">${esc(s.Prompt)}</div></details>` : ""}
+ ${v?.Output ? `<div class="pre">${esc(v.Output)}</div>` : ""}</div>`
+}
+async function remoteDetail(id, op = "show") {
+  const r = await api("remote", { ID: id, Op: op, Alias: state.config.Alias })
+  const st = aggregate(r.Steps)
+  modal(
+    "控制端 · " + id.slice(0, 8),
+    Object.entries(r.Steps)
+      .map(([k, v]) => resultRow(k, v))
+      .join(""),
+    btn("remoteDetail", "refresh-cw", "刷新", "soft", id) +
+      (["uncertain", "running", "queued", "sending"].includes(st)
+        ? btn("remoteResume", "play", "恢复监控", "soft", id) +
+          btn("remoteCancel", "square", "取消任务", "danger", id)
+        : ""),
+    true,
+  )
+}

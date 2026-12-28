@@ -1,0 +1,8 @@
+{
+  "beta_check": {"node":"beta","action":"health"},
+  "alpha_check": {"node":"alpha","action":"health"},
+  "agy": {"node":"alpha","action":"version","agent":"agy","after":["beta_check","alpha_check"]},
+  "claude": {"node":"alpha","action":"version","agent":"claude","after":["agy"]},
+  "codex": {"node":"alpha","action":"version","agent":"codex","after":["claude"]},
+  "opencode": {"node":"alpha","action":"version","agent":"opencode","after":["codex"]}
+}

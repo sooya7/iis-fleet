@@ -1,0 +1,462 @@
+async function sync() {
+  if (syncing) return
+  if (!state.config.Alias) {
+    go("settings")
+    return toast("请选择控制端使用的 SSH 别名")
+  }
+  syncing = true
+  header()
+  toast("正在核对节点和任务…")
+  try {
+    await api("sync")
+    await load()
+    if (tab !== "settings") render()
+    toast("已同步节点与任务")
+  } finally {
+    syncing = false
+    header()
+  }
+}
+async function updated() {
+  close()
+  await load()
+  if (tab !== "settings") render()
+}
+function putDraft(text) {
+  draft = text
+  go("chat")
+  $("#prompt").focus()
+  sizeBox()
+  api("draft", { Text: text }).catch((e) => toast(e.message))
+}
+const repeat = (s, title) => newJob(structuredClone(s), title)
+async function action(act, x) {
+  let i = Number(x),
+    [n, ag] = x.split("|"),
+    m = state.messages.find((v) => v.ID === x),
+    memo = state.memory.find((v) => v.ID === x),
+    run = state.runs.find((v) => v.ID === x),
+    temp = state.templates.find((v) => v.ID === x)
+  if (["addProject", "editProject", "dropProject", "browse", "saveProject"].includes(act))
+    return projectAction(act, x)
+  switch (act) {
+    case "go":
+      return go(x)
+    case "rail":
+      showRail = !showRail
+      localStorage.rail = showRail ? "on" : "off"
+      return render()
+    case "close":
+      return close()
+    case "confirm": {
+      const fn = confirmed
+      confirmed = null
+      close()
+      return fn?.()
+    }
+    case "history":
+      return historyBox()
+    case "jump": {
+      state.messages = allMessages.slice(Math.max(0, allMessages.findIndex((t) => t.ID === x) - 40))
+      go("chat")
+      let el = $("#msg-" + x)
+      if (el) {
+        el.scrollIntoView({ block: "center" })
+        el.classList.add("focus")
+      }
+      return
+    }
+    case "choose":
+      return choose()
+    case "localChat":
+    case "guide":
+      await api("configure", {
+        Config: {
+          ...state.config,
+          Chat: act === "guide" ? "guide" : "local",
+          LocalAgent: x || state.config.LocalAgent,
+        },
+      })
+      return updated()
+    case "quick":
+      if (x === "记住：") return putDraft(x)
+      return send(x)
+    case "send":
+      return send(draft)
+    case "stop":
+      return api("stop")
+    case "copyMsg":
+      await navigator.clipboard.writeText(m.Text)
+      return toast("已复制")
+    case "pinMsg":
+      return editMemo({ Text: m.Text.slice(0, 2000) })
+    case "editMsg":
+      return putDraft(m.Text)
+    case "dropMsg":
+      return confirmIt(
+        "删除这条消息？",
+        "<p>将从主对话和历史检索中移除。已单独保存的记忆会保留。</p>",
+        async () => {
+          await api("deleteMessage", { ID: x })
+          await updated()
+        },
+        "删除",
+        true,
+      )
+    case "proposal": {
+      const p = proposal(m.Text)
+      if (
+        !p ||
+        !p.every(
+          (s) =>
+            s &&
+            typeof s.Node === "string" &&
+            /^s[1-9][0-9]?$/.test(s.Name) &&
+            Object.hasOwn(state.nodes, s.Node) &&
+            ["ask", "health", "version"].includes(s.Action || "ask") &&
+            (s.Action === "health" || activeModels(state.nodes[s.Node]).includes(s.Agent)),
+        )
+      )
+        throw Error("草案包含未连接的节点")
+      const steps = p.map((s) => ({
+        ...nextStep(s.Node, String(s.Agent || ""), String(s.Action || "ask"), String(s.Prompt || "")),
+        Name: s.Name,
+        After: Array.isArray(s.After) ? s.After : [],
+        Include: Array.isArray(s.Include) ? s.Include : [],
+      }))
+      newJob(steps, "聊天草案")
+      reindex()
+      return render()
+    }
+    case "saveSettings":
+      await saveSettings()
+      return
+    case "connect":
+      await saveSettings()
+      return sync()
+    case "models":
+      return saveSettings(true)
+    case "pickModel":
+      close()
+      $("#config [name=Model]").value = x
+      $("#config [name=Chat]").value = "api"
+      return saveSettings()
+    case "sync":
+      return sync()
+    case "diagnose": {
+      toast("正在检查数据库、密钥保护与 CLI 版本…")
+      const results = await api("diagnose")
+      return modal(
+        "本机自检",
+        results
+          .map(
+            (d) =>
+              `<div class="review"><div class="row spread"><b>${esc(d.Name)}</b>${badge(d.Status === "success" ? "通过" : d.Status)}</div><small>${esc(d.Detail)}</small></div>`,
+          )
+          .join("") + "<p>检查只读取本机版本，不验证模型登录或额度。</p>",
+      )
+    }
+    case "folder":
+      return api("folder")
+    case "export":
+      return confirmIt(
+        "导出本地记录？",
+        "<p>会在应用数据目录生成明文 JSON 文件，包含完整聊天、记忆和流程模板，请妥善保管。</p>",
+        async () => {
+          const path = await api("export")
+          modal(
+            "导出完成",
+            `<div class="pre">${esc(path)}</div>`,
+            btn("folder", "folder-open", "打开目录", "primary"),
+          )
+        },
+        "导出",
+      )
+    case "memAdd":
+      return editMemo()
+    case "memEdit":
+      return editMemo(memo)
+    case "saveMemo":
+      await api("remember", {
+        Memory: { ID: editing, Text: $("#memoryText").value, Pinned: $("#dialog [name=Pinned]").checked },
+      })
+      await updated()
+      return toast("已保存记忆")
+    case "forget":
+      return confirmIt(
+        "删除这条记忆？",
+        "<p>删除后不再作为记忆带入对话。原始聊天仍可单独删除。</p>",
+        async () => {
+          await api("forget", { ID: x })
+          await updated()
+        },
+        "删除",
+        true,
+      )
+    case "togglePin":
+      await api("remember", { Memory: { ...memo, Pinned: !memo.Pinned } })
+      return updated()
+    case "toTask":
+      return dispatchPicker(draft)
+    case "pickAgent":
+      return newJob([nextStep(n, ag, "ask", pickText)])
+    case "manualWorkflow":
+      return newJob([nextStep("local", "", "ask", pickText)])
+    case "fromMsg":
+      return newJob([nextStep("local", "", "ask", m.Text)])
+    case "dispatch":
+      return newJob([nextStep(n, ag)])
+    case "health":
+    case "version":
+      return newJob([nextStep(n, ag, act)], nodeName(n) + (act === "health" ? "状态检查" : "版本检查"))
+    case "new":
+    case "reset":
+      return newJob()
+    case "addStep":
+    case "cloneStep":
+    case "removeStep":
+    case "up": {
+      readSteps()
+      let arr = job.Steps
+      if (act === "up") {
+        if (arr[i].After.includes(arr[i - 1].Name) || arr[i].Include.includes(arr[i - 1].Name))
+          throw Error("请先解除与上一步的依赖")
+        ;[arr[i - 1], arr[i]] = [arr[i], arr[i - 1]]
+      } else if (act === "removeStep") {
+        if (arr.some((s) => s.After.includes(arr[i].Name) || s.Include.includes(arr[i].Name)))
+          throw Error("还有步骤依赖它，请先解除关联")
+        arr.splice(i, 1)
+      } else {
+        if (arr.length >= 64) throw Error("每个流程最多 64 步")
+        let next = act === "cloneStep" ? structuredClone(arr[i]) : nextStep(arr.at(-1).Node)
+        next.Name = "newStep"
+        arr.push(next)
+      }
+      reindex()
+      render()
+      if (act === "addStep" || act === "cloneStep") $(".step:last-child").scrollIntoView({ block: "center" })
+      return
+    }
+    case "stopLoop":
+      return confirmIt(
+        "停止后续轮次？",
+        "<p>不会再开启新的一轮。已发出的当前任务可以在记录中单独取消。</p>",
+        async () => {
+          await api("stoploop", { ID: x })
+          toast("已请求停止后续轮次")
+          setTimeout(() => updated().catch(issue), 350)
+        },
+        "停止后续轮次",
+        true,
+      )
+    case "templates":
+      return templates()
+    case "saveTemplate":
+      validateJob()
+      await api("template", { Run: job })
+      await load()
+      return toast("已保存为模板")
+    case "dropTemplate":
+      return confirmIt(
+        "删除模板？",
+        "<p>不会影响已提交的任务。</p>",
+        async () => {
+          await api("dropTemplate", { ID: x })
+          await load()
+          templates()
+        },
+        "删除",
+        true,
+      )
+    case "useTemplate":
+      return repeat(temp.Steps, temp.Title)
+    case "inspectAll":
+      return newJob(
+        Object.keys(state.nodes).map((k, i) => ({ ...nextStep(k, "", "health"), Name: "s" + (i + 1) })),
+        "检查所有节点",
+      )
+    case "versions":
+      if (!state.nodes.local.agents.length) throw Error("尚未检测到本机可用的 CLI")
+      return newJob(
+        state.nodes.local.agents.map((a, i) => ({ ...nextStep("local", a, "version"), Name: "s" + (i + 1) })),
+        "本机 CLI 版本",
+      )
+    case "handoff":
+      return newJob(
+        [
+          nextStep("alpha", "", "health"),
+          { ...nextStep("beta", "", "health"), Name: "s2" },
+          { ...nextStep("beta", "local.audit", "ask", "汇总节点"), Include: ["s1", "s2"], Name: "s3" },
+        ],
+        "跨机汇总",
+      )
+    case "review":
+      return reviewJob()
+    case "detail":
+      return detail(x)
+    case "reuse":
+      return repeat(run.Steps, run.Title)
+    case "resultChat":
+      return putDraft(
+        (
+          "请帮我看一下这次任务的结果：\n" +
+          run.Title +
+          "\n" +
+          Object.entries(run.Results)
+            .map(([k, v]) => k + " · " + v.State + "\n" + v.Output)
+            .join("\n")
+        ).slice(0, 16000),
+      )
+    case "remoteDetail":
+      return remoteDetail(x)
+    case "remoteResume":
+    case "remoteCancel":
+      return confirmIt(
+        "操作控制端上的任务",
+        "<p>恢复监控会继续未执行的后续步骤。取消不会撤销已经产生的改动。</p>",
+        () => remoteDetail(x, act === "remoteResume" ? "resume" : "cancel"),
+        act === "remoteResume" ? "恢复" : "取消执行",
+      )
+    case "deleteRun":
+    case "cancel":
+    case "resume":
+      return confirmIt(
+        act === "cancel" ? "取消这次执行？" : act === "resume" ? "核对并恢复监控？" : "删除本机任务记录？",
+        "<p>已完成的改动和远端记录会保留。恢复监控时，尚未派发的后续任务可以继续执行。</p>",
+        async () => {
+          await api("control", { ID: x, Op: act === "deleteRun" ? "delete" : act })
+          await updated()
+          toast("请求已提交")
+        },
+        "确认",
+        act !== "resume",
+      )
+  }
+}
+function issue(e) {
+  toast(e.message || String(e))
+}
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-act]")
+  if (!b || b.disabled) return
+  e.preventDefault()
+  const { act, arg } = b.dataset
+  b.disabled = true
+  action(act, arg || "")
+    .catch(issue)
+    .finally(() => (b.disabled = false))
+})
+document.addEventListener("submit", (e) => e.preventDefault())
+document.addEventListener("input", (e) => {
+  const { id, value } = e.target
+  if (id === "prompt") {
+    draft = value
+    sizeBox()
+    clearTimeout(draftTimer)
+    draftTimer = setTimeout(() => api("draft", { Text: draft }).catch(issue), 200)
+  }
+  if (id === "memSearch") {
+    memTerm = value
+    $("#memCards").innerHTML = memCards()
+  }
+  if (id === "runSearch") {
+    taskSearch = value
+    $("#runRows").innerHTML = runRows()
+  }
+  if (id === "historySearch") historyRows(value)
+  if (id === "modelFilter") modelChoices(value)
+  if (tab === "build" && e.target.closest("#view") && e.target.tagName !== "SELECT") readSteps()
+})
+document.addEventListener("change", (e) => {
+  if (e.target.id === "loopYes") {
+    readLoop()
+    job.rounds = job.rounds || 2
+    job.every = job.every || 10
+    render()
+    $(".repeatBox").scrollIntoView({ block: "center" })
+  }
+  if (e.target.id === "filter") {
+    filter = e.target.value
+    $("#runRows").innerHTML = runRows()
+  }
+  if (tab === "build" && e.target.closest(".step")) {
+    readSteps()
+    if (e.target.tagName === "SELECT") render()
+  }
+})
+document.addEventListener("keydown", (e) => {
+  if (e.isComposing) return
+  if (e.ctrlKey && e.key.toLowerCase() === "k") {
+    e.preventDefault()
+    historyBox().catch(issue)
+  }
+  if (e.target.id === "prompt" && e.key === " " && draft === "@") {
+    e.preventDefault()
+    dispatchPicker("")
+    return
+  }
+  if (e.target.id === "prompt" && e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault()
+    send(draft).catch(issue)
+  }
+})
+let ticking = false
+async function tick() {
+  if (!state || (!live() && !loopsLive()) || ticking) return
+  ticking = true
+  try {
+    if (
+      !live() &&
+      state.loops.every((l) => l.State !== "running" && (l.State !== "queued" || l.Next > Date.now() + 1500))
+    )
+      return
+    const before = live(),
+      activity = await api("activity")
+    state.runs = activity.runs.sort((a, b) => b.At - a.At)
+    state.loops = activity.loops
+    sidebar()
+    if ((live() < before || !live()) && !busy) {
+      await load()
+      sidebar()
+      if (tab === "chat" && !draft) renderChat()
+    }
+    if (tab === "runs") $("#runRows").innerHTML = runRows()
+    if ($("#rail")) $("#rail").innerHTML = rail()
+    if ($("#dialog").open && $("#dialog").dataset.run) detail($("#dialog").dataset.run)
+  } finally {
+    ticking = false
+  }
+}
+setInterval(() => tick().catch(issue), 1500)
+load()
+  .then(() => {
+    draft = state.draft || ""
+    render()
+  })
+  .catch(issue)
+let pickText = ""
+function dispatchPicker(text) {
+  pickText = text
+  let choices = Object.entries(state.nodes)
+    .map(([key, n]) => {
+      let names = activeModels(n)
+      if (!names.length) return ""
+      return (
+        "<h3>" +
+        esc(nodeName(key)) +
+        "</h3>" +
+        names
+          .map((v) =>
+            btn("pickAgent", "terminal", agentName(v) + "    @" + key + "/" + v, "cardButton", key + "|" + v),
+          )
+          .join("")
+      )
+    })
+    .join("")
+  modal(
+    "交给哪一个 Agent？",
+    "<p>选择后可以核对原文、目录和权限。也可以在对话里直接输入 @节点/Agent 空格 任务内容。</p>" +
+      (choices || "<p>没有可调度的 Agent，先到「节点与 Agent」检查。</p>"),
+    btn("manualWorkflow", "workflow", "手动编排", "soft"),
+  )
+}

@@ -1,0 +1,31 @@
+# Private controller configuration and task history
+fleet.json
+runs/
+projects.json
+editable.json
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+id_rsa*
+id_ed25519*
+
+# Desktop data, exports and builds
+*.db
+*.db.*
+Fleet-*.json
+*.exe
+*.syso
+*.zip
+*.log
+dist/
+build/
+
+# Local development
+__pycache__/
+*.py[cod]
+.venv/
+.idea/
+.vscode/
+.DS_Store
