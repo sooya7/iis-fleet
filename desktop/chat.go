@@ -342,7 +342,11 @@ func (a *App) chatHTTP(w http.ResponseWriter, r *http.Request, query string) {
 		fail(w, errors.New("上一条还在回复"))
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	timeout := a.chatTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	a.chat = cancel
 	s := a.settings()
 	a.guard.Unlock()
@@ -421,8 +425,13 @@ func (a *App) chatHTTP(w http.ResponseWriter, r *http.Request, query string) {
 	if e != nil {
 		m.State = "interrupted"
 		u.State = "interrupted"
-		if ctx.Err() != nil {
-			e = errors.New("回复已停止")
+		var scopeErr *processScopeError
+		if !errors.As(e, &scopeErr) {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(e, context.DeadlineExceeded) {
+				e = errors.New("回复已超时")
+			} else if errors.Is(ctx.Err(), context.Canceled) || errors.Is(e, context.Canceled) {
+				e = errors.New("回复已停止")
+			}
 		}
 		if m.Text == "" {
 			m.Text = e.Error()

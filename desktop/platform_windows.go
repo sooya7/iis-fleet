@@ -39,7 +39,7 @@ func quiet(c *exec.Cmd) {
 		c.SysProcAttr = &windows.SysProcAttr{}
 	}
 	c.SysProcAttr.HideWindow = true
-	c.SysProcAttr.CreationFlags = windows.CREATE_NO_WINDOW
+	c.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
 }
 func alert(s string)              { user.NewProc("MessageBoxW").Call(0, ptr(s), ptr(title), 0x40) }
 func appDir() string              { return filepath.Join(os.Getenv("LOCALAPPDATA"), "iis", "Fleet") }
@@ -229,10 +229,10 @@ func browse() (string, error) {
 }
 
 // npm may expose only a .cmd shim. Text from the user travels over stdin.
-func nativeCmd(ctx context.Context, bin string, args []string) (*exec.Cmd, error) {
+func nativeCmd(bin string, args []string) (*exec.Cmd, error) {
 	ext := strings.ToLower(filepath.Ext(bin))
 	if ext != ".cmd" && ext != ".bat" {
-		return exec.CommandContext(ctx, bin, args...), nil
+		return exec.Command(bin, args...), nil
 	}
 	parts := []string{}
 	for _, s := range append([]string{bin}, args...) {
@@ -245,7 +245,125 @@ func nativeCmd(ctx context.Context, bin string, args []string) (*exec.Cmd, error
 	if e != nil {
 		return nil, e
 	}
-	c := exec.CommandContext(ctx, filepath.Join(system, "cmd.exe"))
+	c := exec.Command(filepath.Join(system, "cmd.exe"))
 	c.SysProcAttr = &windows.SysProcAttr{CmdLine: "cmd.exe /D /V:OFF /S /C \"" + strings.Join(parts, " ") + "\""}
 	return c, nil
+}
+
+type windowsJobOps struct {
+	createJob    func() (windows.Handle, error)
+	configureJob func(job windows.Handle) error
+	openProcess  func(pid uint32) (windows.Handle, error)
+	assignToJob  func(job, proc windows.Handle) error
+	exitCode     func(proc windows.Handle) (uint32, error)
+	terminateJob func(job windows.Handle, code uint32) error
+	terminateOne func(proc windows.Handle, code uint32) error
+	closeHandle  func(h windows.Handle) error
+}
+
+const winStillActive uint32 = 259
+
+var defaultWindowsJobOps = windowsJobOps{
+	createJob: func() (windows.Handle, error) {
+		return windows.CreateJobObject(nil, nil)
+	},
+	configureJob: func(job windows.Handle) error {
+		var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+		info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+		_, err := windows.SetInformationJobObject(
+			job,
+			windows.JobObjectExtendedLimitInformation,
+			uintptr(unsafe.Pointer(&info)),
+			uint32(unsafe.Sizeof(info)),
+		)
+		return err
+	},
+	openProcess: func(pid uint32) (windows.Handle, error) {
+		return windows.OpenProcess(
+			windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION,
+			false,
+			pid,
+		)
+	},
+	assignToJob:  windows.AssignProcessToJobObject,
+	exitCode: func(proc windows.Handle) (uint32, error) {
+		var code uint32
+		err := windows.GetExitCodeProcess(proc, &code)
+		return code, err
+	},
+	terminateJob: windows.TerminateJobObject,
+	terminateOne: windows.TerminateProcess,
+	closeHandle:  windows.CloseHandle,
+}
+
+func runManagedCmd(ctx context.Context, cmd *exec.Cmd) error {
+	return runManagedCmdWithOps(ctx, cmd, defaultWindowsJobOps)
+}
+
+func runManagedCmdWithOps(ctx context.Context, cmd *exec.Cmd, ops windowsJobOps) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	job, err := ops.createJob()
+	if err != nil {
+		return &processScopeError{reason: "无法创建本机任务隔离作业对象", cause: err}
+	}
+	if err := ops.configureJob(job); err != nil {
+		_ = ops.closeHandle(job)
+		return &processScopeError{reason: "无法配置本机任务隔离作业对象", cause: err}
+	}
+	defer func() {
+		_ = ops.closeHandle(job)
+	}()
+
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if cmd.Process == nil || cmd.Process.Pid <= 0 {
+		_ = cmd.Wait()
+		return &processScopeError{reason: "无法确认本机任务进程归属：未获取到有效进程编号"}
+	}
+
+	// Go's os.Process keeps the process handle open until cmd.Wait() returns,
+	// so cmd.Process.Pid cannot be reused by Windows before cmd.Wait().
+	procHandle, err := ops.openProcess(uint32(cmd.Process.Pid))
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return &processScopeError{reason: "无法打开本机任务进程句柄以绑定作业对象", cause: err}
+	}
+
+	assigned := true
+	if assignErr := ops.assignToJob(job, procHandle); assignErr != nil {
+		code, codeErr := ops.exitCode(procHandle)
+		if codeErr == nil && code != winStillActive {
+			// Process already exited before assignment; proceed to Wait cleanly.
+			assigned = false
+		} else {
+			_ = ops.terminateOne(procHandle, 1)
+			_ = ops.closeHandle(procHandle)
+			_ = cmd.Wait()
+			return &processScopeError{reason: "无法将本机任务绑定到隔离作业对象", cause: assignErr}
+		}
+	}
+	_ = ops.closeHandle(procHandle)
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
+	select {
+	case err := <-waitCh:
+		return err
+	case <-ctx.Done():
+		if assigned {
+			if termErr := ops.terminateJob(job, 1); termErr != nil {
+				<-waitCh
+				return &processScopeError{reason: "终止本机任务作业对象失败", cause: termErr}
+			}
+		}
+		<-waitCh
+		return ctx.Err()
+	}
 }

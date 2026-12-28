@@ -46,7 +46,7 @@ func (a *App) diagnose(ctx context.Context) []Diagnostic {
 				row.Status = "已找到"
 				timeout, stop := context.WithTimeout(ctx, 8*time.Second)
 				defer stop()
-				if cmd, e := nativeCmd(timeout, path, []string{"--version"}); e == nil {
+				if cmd, e := nativeCmd(path, []string{"--version"}); e == nil {
 					quiet(cmd)
 					cmd.WaitDelay = 2 * time.Second
 					cmd.Dir = a.dir
@@ -54,7 +54,7 @@ func (a *App) diagnose(ctx context.Context) []Diagnostic {
 					out := &limited{max: 512}
 					cmd.Stdout = out
 					cmd.Stderr = out
-					if cmd.Run() == nil && strings.TrimSpace(out.String()) != "" {
+					if runManagedCmd(timeout, cmd) == nil && strings.TrimSpace(out.String()) != "" {
 						row.Status = "success"
 						row.Detail = cut(strings.TrimSpace(out.String()), 100) + " · " + path
 					} else {
