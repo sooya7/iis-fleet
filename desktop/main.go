@@ -170,6 +170,10 @@ func (a *App) api(ctx context.Context, op string, q input) (any, error) {
 		return M{"loops": entries[Loop](a, "loops"), "runs": entries[Run](a, "runs"), "progress": a.progressSnapshot()}, nil
 	case "start":
 		return a.start(q.Run)
+	case "previewRetry":
+		return a.previewRetry(q.ID)
+	case "retryFailed":
+		return a.retryFailed(q.ID, q.Key, q.Text)
 	case "control":
 		return true, a.control(q.ID, q.Op)
 	case "template":

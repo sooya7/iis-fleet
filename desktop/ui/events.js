@@ -736,6 +736,8 @@ async function action(act, x) {
       return reviewJob()
     case "detail":
       return detail(x)
+    case "retryPreview":
+      return openRetryPreview(x)
     case "reuse":
       return repeat(run.Steps, run.Title)
     case "resultChat":
@@ -790,6 +792,7 @@ $("#dialog").addEventListener("close", () => {
     invalidateHistoryNav()
     delete d.dataset.history
   }
+  if (typeof invalidateRetryPreview === "function") invalidateRetryPreview()
 })
 document.addEventListener("input", (e) => {
   const { id, value } = e.target
@@ -896,7 +899,7 @@ async function tick() {
     }
     if (tab === "runs") $("#runRows").innerHTML = runRows()
     if ($("#rail")) $("#rail").innerHTML = rail()
-    if ($("#dialog").open && $("#dialog").dataset.run) detail($("#dialog").dataset.run)
+    if ($("#dialog").open && $("#dialog").dataset.run) detail($("#dialog").dataset.run, true)
   } finally {
     ticking = false
   }
