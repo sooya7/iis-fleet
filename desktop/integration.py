@@ -26,7 +26,13 @@ def run():
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Mock)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     with sync_playwright() as pw,tempfile.TemporaryDirectory() as tmp:
-        browser=pw.chromium.launch(executable_path=os.environ.get('CHROMIUM','/tmp/chromium'),args=['--no-sandbox'])
+        chromium=os.environ.get('CHROMIUM')
+        launch_kwargs={'args':['--no-sandbox']}
+        if chromium:
+            launch_kwargs['executable_path']=chromium
+        browser=pw.chromium.launch(**launch_kwargs)
+        p=None
+        proc=None
         errors=[]
         bin_dir=Path(tmp)/"bin"
         bin_dir.mkdir()
@@ -36,7 +42,7 @@ def run():
             target.chmod(0o700)
         env=dict(os.environ,FLEET_TEST_DIR=tmp,PATH=str(bin_dir)+":"+os.environ['PATH'])
         def boot():
-            global p,proc
+            nonlocal p,proc
             proc=subprocess.Popen([os.environ.get('FLEET_DEV','/tmp/fleet-dev')],env=env,stdout=subprocess.PIPE,text=True)
             url=proc.stdout.readline().strip()
             p=browser.new_page(viewport={'width':1320,'height':820})
@@ -45,8 +51,13 @@ def run():
             p.goto(url)
             p.locator('#prompt').wait_for()
         def stop():
-            p.close()
-            proc.terminate();proc.wait(5)
+            nonlocal p,proc
+            if p is not None and not p.is_closed():
+                p.close()
+            p=None
+            if proc is not None and proc.poll() is None:
+                proc.terminate();proc.wait(5)
+            proc=None
         def click(k,root=''):
             p.locator(root+' [data-act="'+k+'"]').first.click()
         def go(tab):
@@ -130,8 +141,9 @@ def run():
             assert not errors,errors
             print('PASS · 2 boots, memory + draft persistence, local commands, streaming, recall, history, output filtering, templates, two-step workflow, results, export, theme, 3 sizes, project scopes, agent shortcut, loop stop, diagnostics')
         except Exception:
-            print(errors,p.locator('body').inner_text()[-800:])
-            p.screenshot(path='/tmp/failure.png')
+            if p is not None and not p.is_closed():
+                print(errors,p.locator('body').inner_text()[-800:])
+                p.screenshot(path=os.environ.get('FLEET_FAILURE_SCREENSHOT','/tmp/failure.png'))
             raise
         finally:
             stop();browser.close();server.shutdown()

@@ -1,0 +1,139 @@
+name: Fleet Offline CI
+
+on:
+  pull_request:
+    branches:
+      - stitch/continuous-dev
+  push:
+    branches:
+      - stitch/continuous-dev
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (Go Race, Python Unittest, Playwright UI)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+
+      - name: Verify, vet, and race-test desktop Go package
+        working-directory: desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          go mod verify
+          go vet ./...
+          go test -buildvcs=false -race ./...
+
+      - name: Run controller and node Python unit tests as unprivileged user
+        working-directory: iis-fleet
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          log_file="$(mktemp)"
+          trap 'rm -f "$log_file"' EXIT
+          python3 -m unittest -v 2>&1 | tee "$log_file"
+          grep -Eq '^Ran [1-9][0-9]* tests? in ' "$log_file"
+
+      - name: Build local desktop server binary
+        working-directory: desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          go build -buildvcs=false -o "$RUNNER_TEMP/fleet-dev" .
+
+      - name: Install pinned Playwright and Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check --no-cache-dir playwright==1.65.2
+          python3 -m playwright install --with-deps chromium
+
+      - name: Run desktop Playwright UI integration test
+        working-directory: desktop
+        shell: bash
+        env:
+          FLEET_DEV: ${{ runner.temp }}/fleet-dev
+          FLEET_FAILURE_SCREENSHOT: ${{ runner.temp }}/integration-failure.png
+        run: |
+          set -euo pipefail
+          python3 integration.py
+
+      - name: Archive synthetic UI failure screenshot on failure
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: linux-ui-failure-screenshot
+          path: ${{ runner.temp }}/integration-failure.png
+          retention-days: 3
+          if-no-files-found: ignore
+
+  windows:
+    # Covers Windows compilation, native Go unit tests (non-GUI), and Fleet.exe build.
+    # Does not replace interactive Windows GUI acceptance (WebView2, tray, startup, DPAPI, folder picker).
+    name: Windows (Native Go Unit Tests & Fleet.exe Build)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
+
+      - name: Verify, vet, and run native Windows Go unit tests
+        working-directory: desktop
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          $ErrorActionPreference = "Stop"
+          go mod verify
+          if ($LASTEXITCODE -ne 0) { throw "go mod verify failed" }
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
+          go test -buildvcs=false -v ./...
+          if ($LASTEXITCODE -ne 0) { throw "go test failed" }
+
+      - name: Build Fleet.exe via desktop/build.ps1 and verify SHA256
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\build.ps1
+          $exe = Get-Item -LiteralPath "Fleet.exe"
+          if ($exe.Length -le 0) {
+            throw "Fleet.exe is empty"
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe.FullName).Hash
+          if ($hash -notmatch '^[0-9A-F]{64}$') {
+            throw "Unexpected SHA256 hash format: $hash"
+          }
+          Write-Host "Verified non-empty Fleet.exe ($($exe.Length) bytes) SHA256=$hash"
