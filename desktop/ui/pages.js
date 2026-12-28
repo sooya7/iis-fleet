@@ -332,7 +332,7 @@ function historyRoleLabel(role) {
 }
 async function historyBox() {
   syncDraftFromPrompt()
-  historyReqSeq++
+  invalidateHistoryNav()
   historyState = { query: "", items: [], nextCursor: "", hasMore: false, loading: false }
   modal(
     "查找聊天记录",
@@ -403,6 +403,7 @@ async function queryHistory(rawQuery, append = false) {
     }
     return
   }
+  windowReqSeq++
   const reqId = ++historyReqSeq
   historyState = { query: q, items: [], nextCursor: "", hasMore: false, loading: true }
   renderHistoryList()

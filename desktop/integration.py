@@ -924,6 +924,7 @@ sys.exit(1)
             finally:
                 p2.close()
             go('hosts');relink_row.locator('[data-act="dropProject"]').click();click('confirm')
+            expect(relink_row).to_have_count(0)
             (orig_dir/'old-marker.txt').unlink();orig_dir.rmdir()
             (moved_dir/'new-marker.txt').unlink();moved_dir.rmdir()
             stale_b_dir.rmdir();fresh_c_dir.rmdir()
@@ -1080,6 +1081,7 @@ sys.exit(1)
             go('hosts')
             p.locator('.projectList .agentRow[data-project="draft-proj"] [data-act="dropProject"]').click()
             click('confirm')
+            expect(p.locator('.projectList .agentRow[data-project="draft-proj"]')).to_have_count(0)
             draft_proj_dir.rmdir()
             for w,h in [(840,580),(1280,780),(1920,1080)]:
                 p.set_viewport_size(dict(width=w,height=h))
@@ -1246,9 +1248,84 @@ def run_history_scale_checks(browser, bin_dir, fleet_dev, screenshot_dir=''):
             expect(p.locator('#historyRows .historyRow[data-arg="0000000000000600"]')).to_have_count(0)
             expect(p.locator('#prompt')).to_have_value(draft_text)
 
-            # 6. Click early match #5 -> bounded API (35) + bounded DOM (35, never 1200) + focus + draft preserved.
+            # 5b. Real-browser delayed /api/messageWindow (around) regressions:
+            # Never fake the response; hold the real backend HTTP 200 response and wait deterministically
+            # for api() to consume resp.json() + two animation frames (no fixed sleep masking).
+            def install_around_gate(target_id):
+                p.evaluate("""(targetId) => {
+                    window.__origAroundFetch = window.fetch.bind(window)
+                    window.__slowAroundReady = false
+                    window.__slowAroundConsumed = false
+                    window.__releaseSlowAround = null
+                    window.fetch = async (url, opts) => {
+                        if (url === '/api/messageWindow' && opts && opts.body) {
+                            const body = JSON.parse(opts.body)
+                            if (body.Mode === 'around' && body.ID === targetId) {
+                                const resp = await window.__origAroundFetch(url, opts)
+                                await new Promise((resolve) => {
+                                    window.__slowAroundReady = true
+                                    window.__releaseSlowAround = resolve
+                                })
+                                const origJson = resp.json.bind(resp)
+                                resp.json = async () => {
+                                    try {
+                                        return await origJson()
+                                    } finally {
+                                        window.__slowAroundConsumed = true
+                                    }
+                                }
+                                return resp
+                            }
+                        }
+                        return window.__origAroundFetch(url, opts)
+                    }
+                }""", target_id)
+
+            def release_around_gate():
+                p.evaluate("""() => {
+                    if (window.__releaseSlowAround) window.__releaseSlowAround()
+                    if (window.__origAroundFetch) window.fetch = window.__origAroundFetch
+                }""")
+                p.wait_for_function('() => window.__slowAroundConsumed === true', timeout=3000)
+                p.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+
+            # 5b-i. Click old item -> close history dialog -> switch to Settings -> release real around response:
+            # Must NOT yank user from settings (.scroll) to chatView or mutate chat window.
             p.locator('#historySearch').fill('Alpha-Early-Needle')
             expect(p.locator('#historyRows .historyRow[data-arg="0000000000000005"]')).to_have_count(1)
+            install_around_gate('0000000000000005')
+            p.locator('#historyRows .historyRow[data-arg="0000000000000005"]').click()
+            p.wait_for_function('() => window.__slowAroundReady === true', timeout=3000)
+            p.locator('#dialog [data-act="close"]').click()
+            expect(p.locator('#dialog')).not_to_be_visible()
+            p.locator('#side .nav[data-arg="settings"]').click()
+            expect(p.locator('#view')).to_have_class('scroll')
+            expect(p.locator('#config')).to_be_visible()
+            release_around_gate()
+            expect(p.locator('#view')).to_have_class('scroll')
+            expect(p.locator('#config')).to_be_visible()
+            p.locator('#side .nav[data-arg="chat"]').click()
+            expect(p.locator('#view')).to_have_class('chatView')
+            expect(p.locator('.historyBar')).to_have_count(0)
+            expect(p.locator('#msg-0000000000001200')).to_be_visible()
+            expect(p.locator('#prompt')).to_have_value(draft_text)
+
+            # 5b-ii. New search inside history dialog invalidates in-flight jump:
+            p.keyboard.press('Control+k')
+            expect(p.locator('#dialog')).to_be_visible()
+            p.locator('#historySearch').fill('ALPHA-LATEST-TAIL')
+            expect(p.locator('#historyRows .historyRow[data-arg="0000000000001200"]')).to_have_count(1)
+            install_around_gate('0000000000001200')
+            p.locator('#historyRows .historyRow[data-arg="0000000000001200"]').click()
+            p.wait_for_function('() => window.__slowAroundReady === true', timeout=3000)
+            p.locator('#historySearch').fill('Alpha-Early-Needle')
+            expect(p.locator('#historyRows .historyRow[data-arg="0000000000000005"]')).to_have_count(1)
+            release_around_gate()
+            expect(p.locator('#dialog')).to_be_visible()
+            expect(p.locator('#historyRows .historyRow')).to_have_count(1)
+            expect(p.locator('#historyRows .historyRow[data-arg="0000000000000005"]')).to_have_count(1)
+
+            # 6. Click early match #5 -> bounded API (35) + bounded DOM (35, never 1200) + focus + draft preserved.
             win_before=len(window_api_sizes)
             p.locator('#historyRows .historyRow[data-arg="0000000000000005"]').click()
             expect(p.locator('#dialog')).not_to_be_visible()
@@ -1263,6 +1340,23 @@ def run_history_scale_checks(browser, bin_dir, fleet_dev, screenshot_dir=''):
             expect(p.locator('#prompt')).to_have_value(draft_text)
             if screenshot_dir:
                 p.screenshot(path=str(Path(screenshot_dir)/'history-early-context.png'))
+
+            # 6b. Cancelling a slow jump via Escape while already in a historical window preserves that existing window.
+            p.keyboard.press('Control+k')
+            expect(p.locator('#dialog')).to_be_visible()
+            p.locator('#historySearch').fill('ALPHA-LATEST-TAIL')
+            expect(p.locator('#historyRows .historyRow[data-arg="0000000000001200"]')).to_have_count(1)
+            install_around_gate('0000000000001200')
+            p.locator('#historyRows .historyRow[data-arg="0000000000001200"]').click()
+            p.wait_for_function('() => window.__slowAroundReady === true', timeout=3000)
+            p.keyboard.press('Escape')
+            expect(p.locator('#dialog')).not_to_be_visible()
+            release_around_gate()
+            expect(p.locator('.historyBar')).to_be_visible()
+            assert p.locator('#stream .msg, #stream .event').count()==35
+            assert p.locator('#msg-0000000000000005').count()==1
+            assert p.locator('#msg-0000000000001200').count()==0
+            expect(p.locator('#prompt')).to_have_value(draft_text)
 
             # 7. Step newer and older segments while keeping DOM strictly bounded <= 120 and draft intact.
             p.locator('#stream [data-act="newerWindow"]').click()

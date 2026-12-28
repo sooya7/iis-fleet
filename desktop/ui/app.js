@@ -75,8 +75,15 @@ function toast(text) {
   clearTimeout(toastTimer)
   toastTimer = setTimeout(() => el.classList.remove("visible"), 3600)
 }
+let modalSeq = 0
+function invalidateHistoryNav() {
+  historyReqSeq++
+  windowReqSeq++
+}
 function modal(title, html, footer = "", wide = false) {
   const d = $("#dialog")
+  if (d.dataset.history === "1") invalidateHistoryNav()
+  modalSeq++
   delete d.dataset.run
   delete d.dataset.modelReq
   delete d.dataset.history
@@ -84,7 +91,14 @@ function modal(title, html, footer = "", wide = false) {
   d.innerHTML = `<div class="dialogTitle"><h2>${esc(title)}</h2>${btn("close", "x", "", "icon", "", "关闭")}</div><div class="dialogBody">${html}</div>${footer ? `<footer>${footer}</footer>` : ""}`
   if (!d.open) d.showModal()
 }
-const close = () => $("#dialog").close()
+function close() {
+  const d = $("#dialog")
+  if (d?.dataset?.history === "1") {
+    invalidateHistoryNav()
+    delete d.dataset.history
+  }
+  if (d?.open) d.close()
+}
 let confirmed = null
 function confirmIt(title, body, go, yes = "确认", danger = false) {
   confirmed = go
@@ -198,6 +212,7 @@ function go(k) {
     modelReqSeq++
     lastModelQuery = null
   }
+  windowReqSeq++
   close()
   tab = k
   render()

@@ -46,7 +46,7 @@ type MessageWindow struct {
 	Mode     string  `json:"mode"`
 }
 
-func clampInt(v, def, minVal, maxVal int) int {
+func clampHistoryInt(v, def, minVal, maxVal int) int {
 	if v <= 0 {
 		v = def
 	}
@@ -135,7 +135,7 @@ func makeHistorySnippet(text, query string, maxRunes int) string {
 // latestMessages returns up to limit most recent messages in chronological order
 // and whether at least one older message exists in the messages bucket.
 func (a *App) latestMessages(limit int) ([]Entry, bool) {
-	limit = clampInt(limit, defaultLatestLimit, 1, maxLatestLimit)
+	limit = clampHistoryInt(limit, defaultLatestLimit, 1, maxLatestLimit)
 	rows := make([]Entry, 0, limit)
 	hasOlder := false
 	a.db.View(func(t *bolt.Tx) error {
@@ -164,7 +164,7 @@ func (a *App) latestMessages(limit int) ([]Entry, bool) {
 // searchHistory performs a local, bounded, reverse-chronological keyset-paginated
 // search over the messages bucket.
 func (a *App) searchHistory(query, cursor string, limit int) HistoryPage {
-	limit = clampInt(limit, defaultHistoryLimit, 1, maxHistoryLimit)
+	limit = clampHistoryInt(limit, defaultHistoryLimit, 1, maxHistoryLimit)
 	q := strings.TrimSpace(query)
 	qLower := strings.ToLower(q)
 	cursor = strings.TrimSpace(cursor)
@@ -237,7 +237,7 @@ func (a *App) messageWindow(mode, targetID, cursor string, before, after, limit 
 	}
 	switch mode {
 	case "latest":
-		rows, hasOlder := a.latestMessages(clampInt(limit, defaultLatestLimit, 1, maxLatestLimit))
+		rows, hasOlder := a.latestMessages(clampHistoryInt(limit, defaultLatestLimit, 1, maxLatestLimit))
 		return MessageWindow{
 			Messages: rows,
 			Found:    true,
@@ -251,8 +251,8 @@ func (a *App) messageWindow(mode, targetID, cursor string, before, after, limit 
 		if targetID == "" {
 			return MessageWindow{Messages: []Entry{}, Found: false, Mode: "around"}, nil
 		}
-		before = clampInt(before, defaultWindowSide, 1, maxWindowSide)
-		after = clampInt(after, defaultWindowSide, 1, maxWindowSide)
+		before = clampHistoryInt(before, defaultWindowSide, 1, maxWindowSide)
+		after = clampHistoryInt(after, defaultWindowSide, 1, maxWindowSide)
 		res := MessageWindow{Messages: []Entry{}, Mode: "around", TargetID: targetID}
 
 		a.db.View(func(t *bolt.Tx) error {
@@ -313,7 +313,7 @@ func (a *App) messageWindow(mode, targetID, cursor string, before, after, limit 
 		if cursor == "" {
 			return MessageWindow{}, errors.New("缺少分页游标")
 		}
-		limit = clampInt(limit, defaultWindowStepSize, 1, maxWindowStepSize)
+		limit = clampHistoryInt(limit, defaultWindowStepSize, 1, maxWindowStepSize)
 		res := MessageWindow{Messages: []Entry{}, Found: true, Mode: "older"}
 
 		a.db.View(func(t *bolt.Tx) error {
@@ -363,7 +363,7 @@ func (a *App) messageWindow(mode, targetID, cursor string, before, after, limit 
 		if cursor == "" {
 			return MessageWindow{}, errors.New("缺少分页游标")
 		}
-		limit = clampInt(limit, defaultWindowStepSize, 1, maxWindowStepSize)
+		limit = clampHistoryInt(limit, defaultWindowStepSize, 1, maxWindowStepSize)
 		res := MessageWindow{Messages: []Entry{}, Found: true, Mode: "newer"}
 
 		a.db.View(func(t *bolt.Tx) error {
