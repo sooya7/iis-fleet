@@ -233,10 +233,43 @@ function proposal(text) {
     return null
   }
 }
+function briefSummaryText(b) {
+  const parts = []
+  if (b.totalSteps > 0) {
+    if (b.state === "success") parts.push(`共 ${b.doneSteps}/${b.totalSteps} 步成功`)
+    else if (b.state === "failed") {
+      parts.push(`${b.doneSteps}/${b.totalSteps} 步成功`)
+      if (b.firstIssueStep > 0 && b.firstIssueLabel) parts.push(`首个异常：第 ${b.firstIssueStep} 步（${b.firstIssueLabel}）`)
+    } else if (b.state === "cancelled") {
+      parts.push(`${b.doneSteps}/${b.totalSteps} 步成功，已停止`)
+    } else {
+      parts.push(`已确认 ${b.doneSteps}/${b.totalSteps} 步`)
+      if (b.firstIssueStep > 0 && b.firstIssueLabel) parts.push(`第 ${b.firstIssueStep} 步（${b.firstIssueLabel}）`)
+      else parts.push("结果尚未确认")
+    }
+  } else if (b.state === "uncertain") {
+    parts.push("结果尚未确认")
+  }
+  return parts.join(" · ")
+}
 function message(m) {
   if (m.Role === "event") {
-    const r = state.runs.find((x) => m.Text.endsWith(x.ID.slice(0, 8)))
-    return `<div class="event">${r ? btn("detail", "list-checks", m.Text, "soft", r.ID) : esc(m.Text)}</div>`
+    const targetId = m.RunID || m.Brief?.runId || ""
+    const r = targetId
+      ? state.runs.find((x) => x.ID === targetId)
+      : state.runs.find((x) => m.Text.endsWith(x.ID.slice(0, 8)))
+    if (m.Brief) {
+      const b = m.Brief
+      const stateCls = ["success", "failed", "cancelled", "uncertain"].includes(b.state) ? b.state : "uncertain"
+      const summary = briefSummaryText(b)
+      const head = `<span class="briefHead"><span class="badge ${stateCls}">${esc(b.label || label[stateCls] || "结果待核对")}</span><b class="briefTitle">${esc(b.title)}</b></span>`
+      const meta = `<span class="briefMeta">${summary ? `<span>${esc(summary)}</span>` : ""}<span>${stamp(m.At)}</span>${r ? `<span class="briefLink">查看详情${ico("chevron-right", 14)}</span>` : `<span class="briefGone">记录已删除</span>`}</span>`
+      if (r) {
+        return `<div class="event" id="msg-${esc(m.ID)}"><button type="button" class="runBrief ${stateCls}" data-act="detail" data-arg="${esc(r.ID)}" title="查看任务详情">${head}${meta}</button></div>`
+      }
+      return `<div class="event" id="msg-${esc(m.ID)}"><div class="runBrief ${stateCls} gone">${head}${meta}</div></div>`
+    }
+    return `<div class="event" id="msg-${esc(m.ID)}">${r ? btn("detail", "list-checks", m.Text, "soft", r.ID) : esc(m.Text)}</div>`
   }
   const user = m.Role === "user"
   return `<article class="msg ${user ? "mine" : ""}" id="msg-${m.ID}">

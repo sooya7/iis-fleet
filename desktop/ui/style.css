@@ -640,11 +640,81 @@ header {
 .earlier {
   margin: 10px auto 20px;
 }
+.event {
+  width: 100%;
+  max-width: 100%;
+  display: flex;
+  justify-content: center;
+}
 .event button {
   font-size: 12px;
   color: var(--dim);
 }
-.focus .bubble {
+.runBrief {
+  width: min(100%, 620px);
+  max-width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  text-align: left;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--body);
+}
+.runBrief span {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+button.runBrief:hover {
+  background: var(--paper);
+  border-color: color-mix(in srgb, var(--deep) 45%, var(--line));
+  color: var(--ink);
+}
+.runBrief.gone {
+  cursor: default;
+  opacity: 0.85;
+}
+.briefHead {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.briefTitle {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.briefMeta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 12px;
+  color: var(--dim);
+}
+.briefLink {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--deep);
+  font-weight: 500;
+}
+.briefGone {
+  margin-left: auto;
+  color: var(--dim);
+}
+.focus .bubble,
+.focus .runBrief {
   outline: 2px solid var(--deep);
   outline-offset: -2px;
 }

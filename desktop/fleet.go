@@ -47,6 +47,8 @@ type Run struct {
 	At, Updated                            int64
 	Steps                                  []Step
 	Results                                map[string]Result
+	LoopID                                 string `json:",omitempty"`
+	BriefedState                           string `json:",omitempty"`
 }
 type Receipt struct {
 	Run   string
@@ -367,23 +369,60 @@ func checkRun(r *Run) error {
 	}
 	return nil
 }
-func (a *App) acquireEditLock(cwd string) (func(), bool) {
-	key := filepath.Clean(cwd)
-	if runtime.GOOS == "windows" {
-		key = strings.ToLower(key)
+type localExecLock struct {
+	path  string
+	write bool
+}
+
+func canonicalLockPath(cwd string) string {
+	clean := filepath.Clean(cwd)
+	if real, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = filepath.Clean(real)
 	}
+	return clean
+}
+
+func sameOrSubdirPath(target, base string) bool {
+	if target == "" || base == "" {
+		return false
+	}
+	t := filepath.Clean(target)
+	b := filepath.Clean(base)
+	if runtime.GOOS == "windows" {
+		t = strings.ToLower(t)
+		b = strings.ToLower(b)
+	}
+	if t == b {
+		return true
+	}
+	if !strings.HasSuffix(b, string(os.PathSeparator)) {
+		b += string(os.PathSeparator)
+	}
+	return strings.HasPrefix(t, b)
+}
+
+func pathsOverlap(p1, p2 string) bool {
+	return sameOrSubdirPath(p1, p2) || sameOrSubdirPath(p2, p1)
+}
+
+func (a *App) acquireLocalLock(cwd string, write bool) (func(), bool) {
+	path := canonicalLockPath(cwd)
 	a.local.Lock()
 	defer a.local.Unlock()
-	if a.editLocks == nil {
-		a.editLocks = map[string]struct{}{}
+	if a.localActive == nil {
+		a.localActive = map[uint64]localExecLock{}
 	}
-	if _, busy := a.editLocks[key]; busy {
-		return nil, false
+	for _, active := range a.localActive {
+		if pathsOverlap(path, active.path) && (write || active.write) {
+			return nil, false
+		}
 	}
-	a.editLocks[key] = struct{}{}
+	a.localSeq++
+	lockID := a.localSeq
+	a.localActive[lockID] = localExecLock{path: path, write: write}
 	return func() {
 		a.local.Lock()
-		delete(a.editLocks, key)
+		delete(a.localActive, lockID)
 		a.local.Unlock()
 	}, true
 }
@@ -405,13 +444,11 @@ func (a *App) callLocalWithActivity(ctx context.Context, s Step, onActivity func
 	if e != nil {
 		return "", e
 	}
-	if s.Mode == "edit" {
-		release, ok := a.acquireEditLock(cwd)
-		if !ok {
-			return "", errors.New("本机工作目录正忙，请稍后再试")
-		}
-		defer release()
+	release, ok := a.acquireLocalLock(cwd, s.Mode == "edit")
+	if !ok {
+		return "", errors.New("本机工作目录正忙，请稍后再试")
 	}
+	defer release()
 	stepCtx, cancel := context.WithTimeout(ctx, time.Duration(s.Timeout)*time.Second)
 	defer cancel()
 	args := []string{"--version"}

@@ -25,6 +25,8 @@ type Entry struct {
 	ID, Role, Text, Model, State string
 	At                           int64
 	Pinned                       bool
+	RunID                        string    `json:",omitempty"`
+	Brief                        *RunBrief `json:",omitempty"`
 }
 type App struct {
 	db          *bolt.DB
@@ -34,13 +36,17 @@ type App struct {
 	chat        context.CancelFunc
 	chatTimeout time.Duration
 
-	workers    map[string]context.CancelFunc
-	loops      map[string]context.CancelFunc
-	local      sync.Mutex
-	editLocks  map[string]struct{}
-	progressMu sync.Mutex
-	progress   map[string]StepProgress
-	syncer     sync.Mutex
+	workers      map[string]context.CancelFunc
+	loops        map[string]context.CancelFunc
+	loopProjects map[string]map[string]bool
+	loopUnit     time.Duration
+	loopPoll     time.Duration
+	local        sync.Mutex
+	localActive  map[uint64]localExecLock
+	localSeq     uint64
+	progressMu   sync.Mutex
+	progress     map[string]StepProgress
+	syncer       sync.Mutex
 	quit    context.Context
 	stop    context.CancelFunc
 	wg      sync.WaitGroup
@@ -63,9 +69,9 @@ func openApp(dir string) (*App, error) {
 		return nil, e
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &App{db: db, dir: dir, token: id() + id(), loops: map[string]context.CancelFunc{}, workers: map[string]context.CancelFunc{}, editLocks: map[string]struct{}{}, progress: map[string]StepProgress{}, quit: ctx, stop: cancel}
+	a := &App{db: db, dir: dir, token: id() + id(), loops: map[string]context.CancelFunc{}, loopProjects: map[string]map[string]bool{}, workers: map[string]context.CancelFunc{}, localActive: map[uint64]localExecLock{}, progress: map[string]StepProgress{}, quit: ctx, stop: cancel}
 	e = db.Update(func(t *bolt.Tx) error {
-		for _, name := range []string{"config", "messages", "memory", "runs", "templates", "projects", "loops"} {
+		for _, name := range []string{"config", "messages", "memory", "runs", "templates", "projects", "loops", "briefs"} {
 			if _, e := t.CreateBucketIfNotExists([]byte(name)); e != nil {
 				return e
 			}
@@ -94,7 +100,7 @@ func openApp(dir string) (*App, error) {
 		if r.State == "running" || r.State == "queued" {
 			r.State = "uncertain"
 			r.Error = "上次退出时尚未确认结果，可核对远端回执。"
-			a.save("runs", r.ID, r)
+			a.recordRunBrief(&r)
 		}
 	}
 	return a, nil

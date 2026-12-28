@@ -470,10 +470,14 @@ function validateJob() {
         ? "节点状态检查"
         : job.Steps[0].Action === "version"
           ? "CLI 版本检查"
-          : job.Steps[0].Prompt.trim().slice(0, 34)
+          : "Agent 任务"
 }
 function reviewJob() {
   validateJob()
+  const localPath = (s) =>
+    s.Node === "local" && s.Project !== "desk"
+      ? state.projects.find((p) => p.Name === s.Project)?.Path || ""
+      : ""
   const rows =
     loopWarning() +
     job.Steps.map(
@@ -481,6 +485,7 @@ function reviewJob() {
         s,
         i,
       ) => `<div class="review"><b>${i + 1} · ${esc(nodeName(s.Node))} / ${esc(s.Agent ? agentName(s.Agent) : "状态检查")} · ${esc(s.Project)}</b>
+ ${localPath(s) ? `<small>目录 · ${esc(localPath(s))}</small>` : ""}
  <small>${s.Action === "ask" ? esc(s.Model || "默认模型") + " · " + (s.Mode === "edit" ? "已允许编辑" : "计划模式") : s.Action === "health" ? "节点状态" : "CLI 版本"} · ${s.Timeout} 秒</small>
  ${s.After.length ? `<small>等待 ${esc(s.After.join("、"))}</small>` : ""}
  ${s.Include.length ? `<small>传入 ${esc(s.Include.join("、"))} 的文本结果</small>` : ""}
@@ -595,10 +600,16 @@ function detail(id) {
   const r = state.runs.find((x) => x.ID === id)
   if (!r) return
   currentRun = id
-  const scroll = $("#dialog .dialogBody")?.scrollTop || 0
-  const openDetails = new Set(
-    $$("#dialog details[open][data-step-details]").map((el) => el.dataset.stepDetails),
-  )
+  const d = $("#dialog")
+  const sameRun = Boolean(d?.open && d.dataset.run === id)
+  const scroll = sameRun ? d.querySelector(".dialogBody")?.scrollTop || 0 : 0
+  const openDetails = sameRun
+    ? new Set(
+        [...d.querySelectorAll("details[open][data-step-details]")].map(
+          (el) => el.dataset.stepDetails,
+        ),
+      )
+    : new Set()
   const prog = r.State === "running" ? state.progress?.[r.ID] || null : null
   const body = `<div class="row spread">${badge(r.State)}<small>${date(r.At)} · ${r.ID.slice(0, 8)}</small></div>
  ${r.Remote ? `<p>控制端回执 · ${esc(r.Remote)}</p>` : ""}

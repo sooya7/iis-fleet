@@ -441,3 +441,152 @@ func TestLocalEditLockStillSerializesSameProject(t *testing.T) {
 		t.Fatalf("expected first edit task to succeed, got %+v", r1)
 	}
 }
+
+func TestLocalLockSerializesOverlappingParentChildAndReaderWriter(t *testing.T) {
+	a := testApp(t)
+	sigDir := setupProgressFixture(t)
+
+	parentDir := t.TempDir()
+	childDir := filepath.Join(parentDir, "nested-child")
+	if err := os.MkdirAll(childDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	disjointDir := t.TempDir()
+
+	for _, proj := range []Project{
+		{Name: "parent-work", Path: parentDir, Edit: true},
+		{Name: "child-work", Path: childDir, Edit: true},
+		{Name: "disjoint-work", Path: disjointDir, Edit: true},
+	} {
+		if err := a.project(proj, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	expectBusyRejected := func(title, project, mode, prompt string) {
+		t.Helper()
+		rid := id()
+		if _, err := a.start(Run{
+			ID:    rid,
+			Title: title,
+			Steps: []Step{{Name: "s1", Node: "local", Agent: "claude", Action: "ask", Project: project, Mode: mode, Prompt: prompt, Timeout: 30}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitForCondition(t, title+" rejected as busy", 5*time.Second, func() bool {
+			var r Run
+			a.load("runs", rid, &r)
+			return r.State == "failed"
+		})
+		var r Run
+		a.load("runs", rid, &r)
+		if !strings.Contains(r.Results["s1"].Output, "正忙") {
+			t.Fatalf("%s: expected busy error, got %+v", title, r.Results["s1"])
+		}
+	}
+
+	// 1. Active writer on parent blocks: child writer, child reader, parent reader.
+	// Disjoint writer runs concurrently with isolated live progress.
+	parentEdit := id()
+	if _, err := a.start(Run{
+		ID:    parentEdit,
+		Title: "parent-edit",
+		Steps: []Step{{Name: "s1", Node: "local", Agent: "claude", Action: "ask", Project: "parent-work", Mode: "edit", Prompt: "EDIT_HOLD_PARENT", Timeout: 30}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForSignalFile(t, sigDir, "EDIT_HOLD_PARENT.started", 5*time.Second)
+
+	expectBusyRejected("child-edit-vs-parent-edit", "child-work", "edit", "EDIT_HOLD_CHILD_1")
+	expectBusyRejected("child-read-vs-parent-edit", "child-work", "plan", "QUIET_CHILD_READ")
+	expectBusyRejected("parent-read-vs-parent-edit", "parent-work", "plan", "QUIET_PARENT_READ")
+
+	disjointEdit := id()
+	if _, err := a.start(Run{
+		ID:    disjointEdit,
+		Title: "disjoint-edit",
+		Steps: []Step{{Name: "s1", Node: "local", Agent: "claude", Action: "ask", Project: "disjoint-work", Mode: "edit", Prompt: "EDIT_HOLD_DISJOINT", Timeout: 30}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForSignalFile(t, sigDir, "EDIT_HOLD_DISJOINT.started", 5*time.Second)
+	snap := a.progressSnapshot()
+	if _, ok := snap[parentEdit]; !ok {
+		t.Fatal("expected parentEdit in live progress")
+	}
+	if _, ok := snap[disjointEdit]; !ok {
+		t.Fatal("expected disjointEdit in live progress")
+	}
+
+	// Cancelling parentEdit releases its lock and clears progress while disjointEdit continues.
+	if _, err := a.api(context.Background(), "control", input{ID: parentEdit, Op: "cancel"}); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, "parentEdit cancelled and cleared", 5*time.Second, func() bool {
+		var r Run
+		a.load("runs", parentEdit, &r)
+		_, still := a.progressSnapshot()[parentEdit]
+		return r.State == "cancelled" && !still
+	})
+
+	// 2. Active writer on child blocks parent writer and parent reader.
+	childEdit := id()
+	if _, err := a.start(Run{
+		ID:    childEdit,
+		Title: "child-edit",
+		Steps: []Step{{Name: "s1", Node: "local", Agent: "claude", Action: "ask", Project: "child-work", Mode: "edit", Prompt: "EDIT_HOLD_CHILD_2", Timeout: 30}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForSignalFile(t, sigDir, "EDIT_HOLD_CHILD_2.started", 5*time.Second)
+
+	expectBusyRejected("parent-edit-vs-child-edit", "parent-work", "edit", "EDIT_HOLD_PARENT_2")
+	expectBusyRejected("parent-read-vs-child-edit", "parent-work", "plan", "QUIET_PARENT_READ_2")
+
+	writeSignalFile(t, sigDir, "EDIT_HOLD_CHILD_2.finish")
+	writeSignalFile(t, sigDir, "EDIT_HOLD_DISJOINT.finish")
+	a.wg.Wait()
+
+	// 3. Active reader on child blocks writer on parent and writer on child, while allowing another reader.
+	childRead := id()
+	if _, err := a.start(Run{
+		ID:    childRead,
+		Title: "child-read",
+		Steps: []Step{{Name: "s1", Node: "local", Agent: "claude", Action: "ask", Project: "child-work", Mode: "plan", Prompt: "QUIET_CHILD_HOLD", Timeout: 30}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForSignalFile(t, sigDir, "QUIET_CHILD_HOLD.started", 5*time.Second)
+
+	expectBusyRejected("parent-edit-vs-child-read", "parent-work", "edit", "EDIT_HOLD_PARENT_3")
+	expectBusyRejected("child-edit-vs-child-read", "child-work", "edit", "EDIT_HOLD_CHILD_3")
+
+	parentRead := id()
+	if _, err := a.start(Run{
+		ID:    parentRead,
+		Title: "parent-read",
+		Steps: []Step{{Name: "s1", Node: "local", Agent: "claude", Action: "ask", Project: "parent-work", Mode: "plan", Prompt: "QUIET_PARENT_HOLD", Timeout: 30}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForSignalFile(t, sigDir, "QUIET_PARENT_HOLD.started", 5*time.Second)
+
+	writeSignalFile(t, sigDir, "QUIET_CHILD_HOLD.finish")
+	writeSignalFile(t, sigDir, "QUIET_PARENT_HOLD.finish")
+	a.wg.Wait()
+
+	for _, tc := range []struct {
+		id, want string
+	}{
+		{childEdit, "edit-done"},
+		{disjointEdit, "edit-done"},
+		{childRead, "final-quiet-reply"},
+		{parentRead, "final-quiet-reply"},
+	} {
+		var r Run
+		a.load("runs", tc.id, &r)
+		if r.State != "success" || r.Results["s1"].Output != tc.want {
+			t.Fatalf("run %s: expected success with %q, got %+v", tc.id, tc.want, r)
+		}
+	}
+}

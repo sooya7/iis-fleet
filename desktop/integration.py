@@ -61,6 +61,7 @@ def run():
         browser=pw.chromium.launch(**launch_kwargs)
         p=None
         proc=None
+        current_url=''
         errors=[]
         bin_dir=Path(tmp)/"bin"
         bin_dir.mkdir()
@@ -76,48 +77,52 @@ import json, os, pathlib, sys, time
 if "--version" in sys.argv:
     print("test-version")
     sys.exit(0)
-sig_dir = pathlib.Path(os.environ["FLEET_UI_SIG_DIR"])
 raw = sys.stdin.read().strip()
 key = raw.split()[0] if raw else ""
-def touch(name):
-    (sig_dir / name).write_text("ok")
-def wait_for(name, timeout=15.0):
-    deadline = time.time() + timeout
-    p = sig_dir / name
-    while time.time() < deadline:
-        if p.exists():
-            return True
-        time.sleep(0.02)
-    return False
-touch(key + ".started")
-if key == "UI_PHASED":
-    if not wait_for("UI_PHASED.emit"): sys.exit(2)
-    sys.stderr.write("harmless activity RAW_STDERR_SECRET_UI_999\\n")
-    sys.stderr.flush()
-    touch("UI_PHASED.emitted")
-    if not wait_for("UI_PHASED.finish"): sys.exit(3)
-    print(json.dumps({"result": "ui-phased-done"}))
-    sys.exit(0)
-if key == "UI_QUIET":
-    if not wait_for("UI_QUIET.finish"): sys.exit(4)
-    print(json.dumps({"result": "ui-quiet-done"}))
-    sys.exit(0)
-if key == "UI_ISO_A":
-    if not wait_for("UI_ISO_A.emit"): sys.exit(5)
-    sys.stderr.write("iso-a harmless activity\\n")
-    sys.stderr.flush()
-    touch("UI_ISO_A.emitted")
-    if not wait_for("UI_ISO_A.finish"): sys.exit(6)
-    print(json.dumps({"result": "ui-iso-a-done"}))
-    sys.exit(0)
-if key == "UI_ISO_B":
-    if not wait_for("UI_ISO_B.finish"): sys.exit(7)
-    print(json.dumps({"result": "ui-iso-b-done"}))
-    sys.exit(0)
-if key == "UI_CANCEL":
-    time.sleep(30)
-    sys.exit(0)
-print(json.dumps({"result": "ok"}))
+if key in ("UI_PHASED", "UI_QUIET", "UI_ISO_A", "UI_ISO_B", "UI_CANCEL"):
+    sig_dir = pathlib.Path(os.environ["FLEET_UI_SIG_DIR"])
+    def touch(name):
+        (sig_dir / name).write_text("ok")
+    def wait_for(name, timeout=15.0):
+        deadline = time.time() + timeout
+        p = sig_dir / name
+        while time.time() < deadline:
+            if p.exists():
+                return True
+            time.sleep(0.02)
+        return False
+    touch(key + ".started")
+    if key == "UI_PHASED":
+        if not wait_for("UI_PHASED.emit"): sys.exit(2)
+        sys.stderr.write("harmless activity RAW_STDERR_SECRET_UI_999\\n")
+        sys.stderr.flush()
+        touch("UI_PHASED.emitted")
+        if not wait_for("UI_PHASED.finish"): sys.exit(3)
+        print(json.dumps({"result": "ui-phased-done"}))
+        sys.exit(0)
+    if key == "UI_QUIET":
+        if not wait_for("UI_QUIET.finish"): sys.exit(4)
+        print(json.dumps({"result": "ui-quiet-done"}))
+        sys.exit(0)
+    if key == "UI_ISO_A":
+        if not wait_for("UI_ISO_A.emit"): sys.exit(5)
+        sys.stderr.write("iso-a harmless activity\\n")
+        sys.stderr.flush()
+        touch("UI_ISO_A.emitted")
+        if not wait_for("UI_ISO_A.finish"): sys.exit(6)
+        print(json.dumps({"result": "ui-iso-a-done"}))
+        sys.exit(0)
+    if key == "UI_ISO_B":
+        if not wait_for("UI_ISO_B.finish"): sys.exit(7)
+        print(json.dumps({"result": "ui-iso-b-done"}))
+        sys.exit(0)
+    if key == "UI_CANCEL":
+        time.sleep(30)
+        sys.exit(0)
+if "FAIL_STEP_MARKER" in raw:
+    sys.stderr.write("RAW_ERR_SECRET_MARKER_8821\\n")
+    sys.exit(1)
+print(json.dumps({"result": "SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741 completed"}))
 """)
         fake_claude.chmod(0o700)
         fake_ssh=bin_dir/"ssh"
@@ -182,9 +187,10 @@ sys.exit(1)
         fake_ssh.chmod(0o700)
         env=dict(os.environ,FLEET_TEST_DIR=tmp,FLEET_UI_SIG_DIR=str(sig_dir),PATH=str(bin_dir)+":"+os.environ['PATH'])
         def boot():
-            nonlocal p,proc
+            nonlocal p,proc,current_url
             proc=subprocess.Popen([os.environ.get('FLEET_DEV','/tmp/fleet-dev')],env=env,stdout=subprocess.PIPE,text=True)
             url=proc.stdout.readline().strip()
+            current_url=url
             p=browser.new_page(viewport={'width':1320,'height':820})
             p.set_default_timeout(4000)
             p.on('pageerror',lambda e:errors.append(str(e)))
@@ -367,7 +373,16 @@ sys.exit(1)
             expect(p.locator('#toast')).to_have_text('已保存为模板')
             click('review');click('confirm')
             expect(p.locator('dialog')).to_contain_text('已完成',timeout=6500)
+            first_run_id=p.locator('#dialog').get_attribute('data-run')
+            assert first_run_id,'missing data-run on detail dialog'
             click('resultChat');expect(p.locator('#prompt')).to_have_value(__import__('re').compile('请帮我看一下'))
+            # Concise clickable local run brief appears in persistent chat and opens exact run
+            expect(p.locator('.runBrief[data-arg="'+first_run_id+'"]')).to_contain_text('已完成')
+            expect(p.locator('.runBrief[data-arg="'+first_run_id+'"]')).to_contain_text('共 2/2 步成功')
+            p.locator('.runBrief[data-arg="'+first_run_id+'"]').click()
+            expect(p.locator('#dialog')).to_be_visible()
+            assert p.locator('#dialog').get_attribute('data-run')==first_run_id
+            click('close')
             go('runs');click('detail','#runRows');click('reuse')
             assert p.locator('.step').count()==2
             p.locator('#loopYes').check();click('review')
@@ -376,6 +391,128 @@ sys.exit(1)
             expect(p.locator('.cycle')).to_contain_text('1 / 2',timeout=6000)
             click('stopLoop');click('confirm')
             expect(p.locator('.cycle')).to_contain_text('已取消',timeout=5000)
+            # Real UI workflow with synthetic output privacy marker: never in chat brief or model calls, inspectable on demand in detail
+            calls_before_brief=len(calls)
+            go('build');click('reset')
+            p.locator('#jobTitle').fill('隐私检查任务')
+            p.locator('[data-step="0"] [name=Agent]').select_option('claude')
+            p.locator('[data-step="0"] [name=Prompt]').fill('请检查当前状态')
+            click('review');click('confirm')
+            expect(p.locator('dialog')).to_contain_text('已完成',timeout=6500)
+            privacy_run_id=p.locator('#dialog').get_attribute('data-run')
+            click('close')
+            go('chat')
+            expect(p.locator('.runBrief[data-arg="'+privacy_run_id+'"]')).to_contain_text('隐私检查任务')
+            expect(p.locator('.runBrief[data-arg="'+privacy_run_id+'"]')).to_contain_text('共 1/1 步成功')
+            assert 'SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741' not in p.locator('#stream').inner_text()
+            assert len(calls)==calls_before_brief,'run brief must not call external model'
+            p.locator('.runBrief[data-arg="'+privacy_run_id+'"]').click()
+            expect(p.locator('#dialog')).to_be_visible()
+            assert p.locator('#dialog').get_attribute('data-run')==privacy_run_id
+            expect(p.locator('#dialog')).to_contain_text('SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741')
+            click('close')
+            # Real UI failing 2-step workflow: truthful failure brief + bounded privacy-preserving resultChat draft
+            go('build');click('reset')
+            p.locator('#jobTitle').fill('两步异常测试')
+            p.locator('[data-step="0"] [name=Agent]').select_option('claude')
+            p.locator('[data-step="0"] [name=Prompt]').fill('step1 private check')
+            click('addStep')
+            p.locator('[data-step="1"] [name=Agent]').select_option('claude')
+            p.locator('[data-step="1"] [name=Prompt]').fill('trigger FAIL_STEP_MARKER')
+            p.locator('[data-step="1"] [name=dep0]').select_option('after')
+            click('review');click('confirm')
+            expect(p.locator('dialog')).to_contain_text('失败',timeout=6500)
+            fail_run_id=p.locator('#dialog').get_attribute('data-run')
+            # Local details retain raw output on demand
+            expect(p.locator('#dialog')).to_contain_text('SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741')
+            # details -> 带回对话 produces bounded status/count/step-number-only draft (no raw output, commands, or title)
+            click('resultChat')
+            draft_val=p.locator('#prompt').input_value()
+            assert '请帮我看一下这次任务的结果：状态 失败' in draft_val, draft_val
+            assert '1/2 步成功' in draft_val and '第 2 步（失败）' in draft_val, draft_val
+            assert len(draft_val)<=240, draft_val
+            for forbidden in ('SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741','FAIL_STEP_MARKER','RAW_ERR_SECRET_MARKER_8821','两步异常测试','claude','step1 private check'):
+                assert forbidden not in draft_val, (forbidden,draft_val)
+            # Sending that draft transfers only bounded status/count/step-number text, never raw CLI output
+            calls_before_send=len(calls)
+            click('send')
+            expect(p.locator('[data-act=send]')).to_be_visible(timeout=5000)
+            p.wait_for_timeout(180)
+            assert len(calls)==calls_before_send+1
+            sent_payload=json.dumps(calls[-1],ensure_ascii=False)
+            for forbidden in ('SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741','FAIL_STEP_MARKER','RAW_ERR_SECRET_MARKER_8821'):
+                assert forbidden not in sent_payload, (forbidden,sent_payload)
+            fail_brief=p.locator('.runBrief[data-arg="'+fail_run_id+'"]')
+            expect(fail_brief).to_contain_text('两步异常测试')
+            expect(fail_brief).to_contain_text('失败')
+            expect(fail_brief).to_contain_text('1/2 步成功')
+            expect(fail_brief).to_contain_text('首个异常：第 2 步（失败）')
+            assert 'FAIL_STEP_MARKER' not in p.locator('#stream').inner_text()
+            assert 'RAW_ERR_SECRET_MARKER_8821' not in p.locator('#stream').inner_text()
+            assert 'SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741' not in p.locator('#stream').inner_text()
+            # Real untitled ask workflow: private prompt is NOT repeated verbatim as chat card title, exact RunID link preserved
+            go('build');click('reset')
+            p.locator('[data-step="0"] [name=Agent]').select_option('claude')
+            p.locator('[data-step="0"] [name=Prompt]').fill('SYNTHETIC_PRIVATE_PROMPT_6612 inspect credentials')
+            click('review');click('confirm')
+            expect(p.locator('dialog')).to_contain_text('已完成',timeout=6500)
+            untitled_run_id=p.locator('#dialog').get_attribute('data-run')
+            click('close')
+            go('chat')
+            untitled_brief=p.locator('.runBrief[data-arg="'+untitled_run_id+'"]')
+            expect(untitled_brief).to_contain_text('Agent 任务')
+            expect(untitled_brief).to_contain_text('共 1/1 步成功')
+            assert 'SYNTHETIC_PRIVATE_PROMPT_6612' not in p.locator('#stream').inner_text()
+            untitled_brief.click()
+            expect(p.locator('#dialog')).to_be_visible()
+            assert p.locator('#dialog').get_attribute('data-run')==untitled_run_id
+            expect(p.locator('#dialog')).to_contain_text('SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741')
+            click('close')
+            # Two different real loop IDs with identical title and steps each report their round-1 result without false suppression/recovery
+            for loop_idx in range(2):
+                go('build');click('reset')
+                p.locator('#jobTitle').fill('同计划双循环测试')
+                p.locator('[data-step="0"] [name=Action]').select_option('health')
+                p.locator('#loopYes').check()
+                click('review');click('confirm')
+                expect(p.locator('.cycle',has_text='同计划双循环测试').nth(0)).to_contain_text('1 / 2',timeout=6000)
+                p.locator('.cycle',has_text='同计划双循环测试').locator('[data-act=stopLoop]').first.click()
+                click('confirm')
+                expect(p.locator('.cycle',has_text='同计划双循环测试').nth(0)).to_contain_text('已取消',timeout=5000)
+            go('chat')
+            dup_loop_briefs=p.locator('.runBrief',has_text='同计划双循环测试 · 第 1/2 轮')
+            expect(dup_loop_briefs).to_have_count(2)
+            loop_run_ids=[dup_loop_briefs.nth(0).get_attribute('data-arg'),dup_loop_briefs.nth(1).get_attribute('data-arg')]
+            assert loop_run_ids[0] and loop_run_ids[1] and loop_run_ids[0]!=loop_run_ids[1], loop_run_ids
+            for idx in range(2):
+                assert '已恢复' not in dup_loop_briefs.nth(idx).inner_text()
+                dup_loop_briefs.nth(idx).click()
+                expect(p.locator('#dialog')).to_be_visible()
+                assert p.locator('#dialog').get_attribute('data-run')==loop_run_ids[idx]
+                click('close')
+            brief_count_before_reload=p.locator('.runBrief').count()
+            if os.environ.get('FLEET_SCREENSHOT_DIR'):
+                Path(os.environ['FLEET_SCREENSHOT_DIR']).mkdir(parents=True,exist_ok=True)
+                p.screenshot(path=str(Path(os.environ['FLEET_SCREENSHOT_DIR'])/'chat-run-briefs-light.png'))
+            fail_brief.click()
+            expect(p.locator('#dialog')).to_be_visible()
+            assert p.locator('#dialog').get_attribute('data-run')==fail_run_id
+            if os.environ.get('FLEET_SCREENSHOT_DIR'):
+                p.screenshot(path=str(Path(os.environ['FLEET_SCREENSHOT_DIR'])/'chat-run-brief-detail.png'))
+            click('close')
+            # Reload and full backend reopen preserve exact brief count, privacy, and links without duplicates
+            p.reload();p.locator('#prompt').wait_for()
+            assert p.locator('.runBrief').count()==brief_count_before_reload
+            stop();boot()
+            assert p.locator('.runBrief').count()==brief_count_before_reload
+            expect(p.locator('.runBrief',has_text='同计划双循环测试 · 第 1/2 轮')).to_have_count(2)
+            stream_after_reopen=p.locator('#stream').inner_text()
+            for forbidden in ('SYNTHETIC_PRIVATE_PROMPT_6612','SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741','FAIL_STEP_MARKER','RAW_ERR_SECRET_MARKER_8821'):
+                assert forbidden not in stream_after_reopen, forbidden
+            p.locator('.runBrief[data-arg="'+untitled_run_id+'"]').click()
+            expect(p.locator('#dialog')).to_be_visible()
+            assert p.locator('#dialog').get_attribute('data-run')==untitled_run_id
+            click('close')
             go('settings')
             p.locator('[name=Theme]').select_option('dark');click('saveSettings')
             expect(p.locator('html')).to_have_attribute('data-theme','dark')
@@ -452,7 +589,7 @@ sys.exit(1)
             expect(p.locator('[name=Mode] option[value="edit"]')).to_have_count(0)
             go('hosts');click('dropProject');click('confirm')
             local_edit_dir.rmdir()
-            # Live progress UI acceptance: before/after output -> completion, quiet task, two-task isolation + reload, cancel
+            # Live progress UI acceptance: before/after output -> completion, quiet task, two-task isolation + disclosure scoping + reload, cancel
             def wait_sig(name, timeout=8.0):
                 deadline=time.time()+timeout
                 target=sig_dir/name
@@ -514,7 +651,7 @@ sys.exit(1)
             expect(p.locator('#dialog')).to_contain_text('ui-quiet-done',timeout=5000)
             assert p.locator('#dialog .liveProgress').count()==0
             click('close','#dialog')
-            # 3. Two-task isolation + switching detail modals + page reload
+            # 3. Two-task isolation + same-run disclosure scoping + switching detail modals + page reload
             start_local_claude_task('隔离任务A','UI_ISO_A')
             wait_sig('UI_ISO_A.started')
             click('close','#dialog')
@@ -525,9 +662,16 @@ sys.exit(1)
             wait_sig('UI_ISO_A.emitted')
             p.locator('.runRow',has_text='隔离任务A').first.click()
             expect(p.locator('#dialog .liveProgress')).to_contain_text('最近有输出',timeout=5000)
+            # Expand 原始指令 on task A/s1 -> stays open across same-run live refresh
+            p.locator('#dialog details[data-step-details="s1"] summary').click()
+            assert p.locator('#dialog details[data-step-details="s1"]').evaluate('el => el.open') is True
+            p.wait_for_timeout(1200)
+            assert p.locator('#dialog details[data-step-details="s1"]').evaluate('el => el.open') is True
             click('close','#dialog')
+            # Opening task B/s1 must NOT inherit task A's expanded 原始指令 disclosure
             p.locator('.runRow',has_text='隔离任务B').first.click()
             expect(p.locator('#dialog .liveProgress')).to_contain_text('尚未收到输出',timeout=5000)
+            assert p.locator('#dialog details[data-step-details="s1"]').evaluate('el => el.open') is False
             click('close','#dialog')
             p.reload();p.locator('#prompt').wait_for();go('runs')
             p.locator('.runRow',has_text='隔离任务A').first.click()
@@ -552,6 +696,180 @@ sys.exit(1)
             if live_shot_dir:
                 p.screenshot(path=str(Path(live_shot_dir)/'live-cancelled.png'))
             click('close','#dialog')
+            # Moved local project relink regression: temporary fake dirs, active-work blocking,
+            # invalid path, cancellation, permission reset, reloaded persistence, and old alias reuse.
+            orig_dir=Path(tmp).parent/('relink-old-'+Path(tmp).name)
+            moved_dir=Path(tmp).parent/('relink-new-'+Path(tmp).name)
+            orig_dir.mkdir();moved_dir.mkdir()
+            (orig_dir/'old-marker.txt').write_text('keep-old')
+            (moved_dir/'new-marker.txt').write_text('keep-new')
+            orig_real=str(orig_dir.resolve())
+            moved_real=str(moved_dir.resolve())
+            go('hosts');click('addProject')
+            p.locator('[name=ProjectName]').fill('relink-work')
+            p.locator('[name=Path]').fill(orig_real)
+            p.locator('#dialog [name=Edit]').check()
+            click('saveProject')
+            relink_row=p.locator('.projectList .agentRow[data-project="relink-work"]')
+            expect(relink_row).to_contain_text(orig_real)
+            expect(relink_row).to_contain_text('允许编辑')
+            # Save a workflow template (edit mode) and run a history item referencing the old alias
+            go('build');click('reset')
+            p.locator('#jobTitle').fill('relink-tpl')
+            p.locator('[name=Node]').select_option('local')
+            p.locator('[name=Agent]').select_option('claude')
+            p.locator('[name=Project]').select_option('relink-work')
+            p.locator('[name=Mode]').select_option('edit')
+            p.locator('[name=Prompt]').fill('检查 relink-work 变更')
+            click('saveTemplate')
+            expect(p.locator('#toast')).to_have_text('已保存为模板')
+            # Run a plan-mode history job on relink-work so run history references relink-work
+            p.locator('#jobTitle').fill('relink-history')
+            p.locator('[name=Mode]').select_option('plan')
+            click('review')
+            expect(p.locator('#dialog')).to_contain_text('relink-work')
+            expect(p.locator('#dialog')).to_contain_text(orig_real)
+            click('confirm')
+            expect(p.locator('#dialog')).to_contain_text('已完成',timeout=6500)
+            click('close')
+            # Start an approved queued loop referencing relink-work to verify active-work blocking
+            go('build');click('reset')
+            p.locator('#jobTitle').fill('relink-active-loop')
+            p.locator('[name=Node]').select_option('local')
+            p.locator('[name=Agent]').select_option('claude')
+            p.locator('[name=Project]').select_option('relink-work')
+            p.locator('[name=Mode]').select_option('plan')
+            p.locator('[name=Prompt]').fill('循环检查 relink-work')
+            p.locator('#loopYes').check()
+            click('review');click('confirm')
+            expect(p.locator('.cycle').first).to_contain_text('1 / 2',timeout=6000)
+            # Active-work blocking: relink must be rejected without mutating anything
+            go('hosts')
+            relink_row.locator('[data-act="relinkProject"]').click()
+            p.locator('#dialog [name=Path]').fill(moved_real)
+            click('reviewRelink')
+            expect(p.locator('#dialog .alertNote')).to_contain_text('正在运行或已排队待执行的任务')
+            click('close')
+            expect(relink_row).to_contain_text(orig_real)
+            expect(relink_row).to_contain_text('允许编辑')
+            # Stop the queued loop so relink can proceed
+            go('runs')
+            p.locator('.cycle [data-act="stopLoop"]').first.click();click('confirm')
+            expect(p.locator('.cycle').first).to_contain_text('已取消',timeout=5000)
+            # Invalid path rejection
+            go('hosts')
+            relink_row.locator('[data-act="relinkProject"]').click()
+            expect(p.locator('#dialog [name=OldPath]')).to_have_value(orig_real)
+            expect(p.locator('#dialog [name=Edit]')).not_to_be_checked()
+            if os.environ.get('FLEET_SCREENSHOT_DIR'):
+                p.locator('#dialog [name=Path]').fill(moved_real)
+                p.screenshot(path=str(Path(os.environ['FLEET_SCREENSHOT_DIR'])/'relink-modal.png'))
+            p.locator('#dialog [name=Path]').fill(str(Path(tmp).parent/('missing-relink-'+Path(tmp).name)))
+            click('reviewRelink')
+            expect(p.locator('#dialog .alertNote')).to_contain_text('无法定位该目录')
+            # Cancellation at confirmation step leaves project unchanged
+            p.locator('#dialog [name=Path]').fill(moved_real)
+            expect(p.locator('#dialog [name=Edit]')).not_to_be_checked()
+            click('reviewRelink')
+            expect(p.locator('#dialog')).to_contain_text('确认重新关联 · relink-work')
+            expect(p.locator('#dialog')).to_contain_text('原目录：'+orig_real)
+            expect(p.locator('#dialog')).to_contain_text('新目录：'+moved_real)
+            expect(p.locator('#dialog')).to_contain_text('分析模式（只读）')
+            expect(p.locator('#dialog')).to_contain_text('已重置原目录编辑权限')
+            if os.environ.get('FLEET_SCREENSHOT_DIR'):
+                p.screenshot(path=str(Path(os.environ['FLEET_SCREENSHOT_DIR'])/'relink-confirm.png'))
+            click('close')
+            expect(relink_row).to_contain_text(orig_real)
+            expect(relink_row).to_contain_text('允许编辑')
+            # Deliberate relink with default read-only permission reset
+            relink_row.locator('[data-act="relinkProject"]').click()
+            p.locator('#dialog [name=Path]').fill(moved_real)
+            expect(p.locator('#dialog [name=Edit]')).not_to_be_checked()
+            click('reviewRelink')
+            click('confirm')
+            expect(p.locator('#toast')).to_contain_text('项目目录已重新关联')
+            expect(relink_row).to_contain_text(moved_real)
+            expect(relink_row).to_contain_text('分析模式')
+            expect(p.locator('.hosts')).to_contain_text('relink-work（只读）')
+            expect(p.locator('.hosts')).to_contain_text('desk（只读）')
+            expect(p.locator('.hosts')).to_contain_text('editable-app（可编辑）')
+            if os.environ.get('FLEET_SCREENSHOT_DIR'):
+                p.screenshot(path=str(Path(os.environ['FLEET_SCREENSHOT_DIR'])/'hosts-relinked.png'))
+            # Neither folder was deleted, renamed, copied, or touched
+            assert (orig_dir/'old-marker.txt').read_text()=='keep-old'
+            assert (moved_dir/'new-marker.txt').read_text()=='keep-new'
+            assert not (moved_dir/'old-marker.txt').exists()
+            assert not (orig_dir/'new-marker.txt').exists()
+            # Reloaded persistence (page reload + full process restart)
+            p.reload();p.locator('#prompt').wait_for();go('hosts')
+            expect(relink_row).to_contain_text(moved_real)
+            expect(relink_row).to_contain_text('分析模式')
+            stop();boot();go('hosts')
+            relink_row=p.locator('.projectList .agentRow[data-project="relink-work"]')
+            expect(relink_row).to_contain_text(moved_real)
+            expect(relink_row).to_contain_text('分析模式')
+            # Old alias reuse via saved template: resets edit mode to plan and still requires final user review
+            go('build');click('templates')
+            p.locator('#dialog [data-act="useTemplate"]',has_text='relink-tpl').click()
+            expect(p.locator('[name=Project]')).to_have_value('relink-work')
+            expect(p.locator('[name=Project] option[value="relink-work"]')).to_have_text('relink-work · 只读')
+            expect(p.locator('[name=Mode]')).to_have_value('plan')
+            expect(p.locator('[name=Mode] option[value="edit"]')).to_have_count(0)
+            click('review')
+            expect(p.locator('#dialog')).to_contain_text('确认派发 · relink-tpl')
+            expect(p.locator('#dialog')).to_contain_text(moved_real)
+            click('close')
+            # Old alias reuse via run history: still refers to relink-work and executes after final user review
+            go('runs')
+            p.locator('#runRows .runRow',has_text='relink-history').first.click()
+            click('reuse')
+            expect(p.locator('[name=Project]')).to_have_value('relink-work')
+            click('review')
+            expect(p.locator('#dialog')).to_contain_text(moved_real)
+            click('confirm')
+            expect(p.locator('#dialog')).to_contain_text('已完成',timeout=6500)
+            click('close')
+            # Two-window concurrent relink regression: window 1 previews moved->B, window 2 previews moved->C,
+            # window 2 confirms C, then window 1's stale confirmation (B) is rejected without overwriting C.
+            stale_b_dir=Path(tmp).parent/('relink-b-'+Path(tmp).name)
+            fresh_c_dir=Path(tmp).parent/('relink-c-'+Path(tmp).name)
+            stale_b_dir.mkdir();fresh_c_dir.mkdir()
+            stale_b_real=str(stale_b_dir.resolve())
+            fresh_c_real=str(fresh_c_dir.resolve())
+            go('hosts')
+            p2=browser.new_page(viewport={'width':1320,'height':820})
+            p2.set_default_timeout(4000)
+            p2.on('pageerror',lambda e:errors.append(str(e)))
+            try:
+                p2.goto(current_url)
+                p2.locator('#prompt').wait_for()
+                p2.locator('#side .nav[data-arg="hosts"]').click()
+                relink_row2=p2.locator('.projectList .agentRow[data-project="relink-work"]')
+                expect(relink_row2).to_contain_text(moved_real)
+                # Window 1 opens relink preview moved -> B
+                relink_row.locator('[data-act="relinkProject"]').click()
+                p.locator('#dialog [name=Path]').fill(stale_b_real)
+                click('reviewRelink')
+                expect(p.locator('#dialog')).to_contain_text('新目录：'+stale_b_real)
+                # Window 2 opens relink preview moved -> C and confirms C
+                relink_row2.locator('[data-act="relinkProject"]').click()
+                p2.locator('#dialog [name=Path]').fill(fresh_c_real)
+                p2.locator('[data-act="reviewRelink"]').first.click()
+                expect(p2.locator('#dialog')).to_contain_text('新目录：'+fresh_c_real)
+                p2.locator('[data-act="confirm"]').first.click()
+                expect(p2.locator('#toast')).to_contain_text('项目目录已重新关联')
+                expect(relink_row2).to_contain_text(fresh_c_real)
+                # Window 1 now confirms its stale preview (B): must be rejected and refresh to C
+                click('confirm')
+                expect(p.locator('#toast')).to_contain_text('重新预览')
+                expect(relink_row).to_contain_text(fresh_c_real)
+                assert stale_b_real not in relink_row.inner_text()
+            finally:
+                p2.close()
+            go('hosts');relink_row.locator('[data-act="dropProject"]').click();click('confirm')
+            (orig_dir/'old-marker.txt').unlink();orig_dir.rmdir()
+            (moved_dir/'new-marker.txt').unlink();moved_dir.rmdir()
+            stale_b_dir.rmdir();fresh_c_dir.rmdir()
             for w,h in [(840,580),(1280,780),(1920,1080)]:
                 p.set_viewport_size(dict(width=w,height=h))
                 for tab in ['chat','hosts','settings','memory','build','runs']:
