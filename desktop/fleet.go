@@ -367,7 +367,32 @@ func checkRun(r *Run) error {
 	}
 	return nil
 }
+func (a *App) acquireEditLock(cwd string) (func(), bool) {
+	key := filepath.Clean(cwd)
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	a.local.Lock()
+	defer a.local.Unlock()
+	if a.editLocks == nil {
+		a.editLocks = map[string]struct{}{}
+	}
+	if _, busy := a.editLocks[key]; busy {
+		return nil, false
+	}
+	a.editLocks[key] = struct{}{}
+	return func() {
+		a.local.Lock()
+		delete(a.editLocks, key)
+		a.local.Unlock()
+	}, true
+}
+
 func (a *App) callLocal(ctx context.Context, s Step) (string, error) {
+	return a.callLocalWithActivity(ctx, s, nil)
+}
+
+func (a *App) callLocalWithActivity(ctx context.Context, s Step, onActivity func(int)) (string, error) {
 	if s.Action == "health" {
 		b, _ := json.Marshal(localNode())
 		return string(b), nil
@@ -376,16 +401,19 @@ func (a *App) callLocal(ctx context.Context, s Step) (string, error) {
 	if bin == "" {
 		return "", errors.New("在本机没有找到 " + s.Agent)
 	}
-	if !a.local.TryLock() {
-		return "", errors.New("本机工作目录正忙，请稍后再试")
-	}
-	defer a.local.Unlock()
-	stepCtx, cancel := context.WithTimeout(ctx, time.Duration(s.Timeout)*time.Second)
-	defer cancel()
 	cwd, e := a.directory(s)
 	if e != nil {
 		return "", e
 	}
+	if s.Mode == "edit" {
+		release, ok := a.acquireEditLock(cwd)
+		if !ok {
+			return "", errors.New("本机工作目录正忙，请稍后再试")
+		}
+		defer release()
+	}
+	stepCtx, cancel := context.WithTimeout(ctx, time.Duration(s.Timeout)*time.Second)
+	defer cancel()
 	args := []string{"--version"}
 	input := ""
 	file := filepath.Join(a.dir, "answer-"+id()+".txt")
@@ -439,7 +467,12 @@ func (a *App) callLocal(ctx context.Context, s Step) (string, error) {
 	quiet(cmd)
 	cmd.WaitDelay = 2 * time.Second
 	out := &limited{max: 4 << 20}
-	cmd.Stdout = out
+	if onActivity != nil {
+		cmd.Stdout = &activityWriter{dst: out, onWrite: onActivity}
+		cmd.Stderr = &activityWriter{dst: io.Discard, onWrite: onActivity}
+	} else {
+		cmd.Stdout = out
+	}
 	if e := runManagedCmd(stepCtx, cmd); e != nil {
 		var scopeErr *processScopeError
 		if errors.As(e, &scopeErr) {

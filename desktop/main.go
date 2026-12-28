@@ -54,7 +54,7 @@ func (a *App) state() M {
 	if len(rows) > 120 {
 		rows = rows[len(rows)-120:]
 	}
-	return M{"loops": entries[Loop](a, "loops"), "projects": entries[Project](a, "projects"), "config": a.settings(), "messages": rows, "memory": entries[Entry](a, "memory"), "runs": runs, "templates": entries[Run](a, "templates"), "draft": draft, "nodes": nodes, "synced": synced, "remote": remote, "aliases": aliases(), "dir": a.dir}
+	return M{"loops": entries[Loop](a, "loops"), "projects": entries[Project](a, "projects"), "config": a.settings(), "messages": rows, "memory": entries[Entry](a, "memory"), "runs": runs, "progress": a.progressSnapshot(), "templates": entries[Run](a, "templates"), "draft": draft, "nodes": nodes, "synced": synced, "remote": remote, "aliases": aliases(), "dir": a.dir}
 }
 func (a *App) api(ctx context.Context, op string, q input) (any, error) {
 	switch op {
@@ -160,7 +160,7 @@ func (a *App) api(ctx context.Context, op string, q input) (any, error) {
 	case "stoploop":
 		return true, a.endLoop(q.ID)
 	case "activity":
-		return M{"loops": entries[Loop](a, "loops"), "runs": entries[Run](a, "runs")}, nil
+		return M{"loops": entries[Loop](a, "loops"), "runs": entries[Run](a, "runs"), "progress": a.progressSnapshot()}, nil
 	case "start":
 		return a.start(q.Run)
 	case "control":

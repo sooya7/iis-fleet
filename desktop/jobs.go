@@ -112,7 +112,13 @@ func (a *App) spawn(r Run, resume bool) {
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
-		defer func() { cancel(); a.guard.Lock(); delete(a.workers, r.ID); a.guard.Unlock() }()
+		defer func() {
+			a.clearRunProgress(r.ID)
+			cancel()
+			a.guard.Lock()
+			delete(a.workers, r.ID)
+			a.guard.Unlock()
+		}()
 		r.State = "running"
 		r.Error = ""
 		a.persist(&r)
@@ -246,12 +252,27 @@ func (a *App) mixed(ctx context.Context, r *Run) error {
 		s.Include = nil
 		v := Result{State: "running", Node: s.Node, Agent: s.Agent, Started: time.Now().Unix()}
 		r.Results[s.Name] = v
+		if s.Node == "local" && s.Action != "health" {
+			a.startStepProgress(r.ID, s.Name, s.Node, s.Agent)
+		} else {
+			a.clearRunProgress(r.ID)
+		}
 		a.persist(r)
 		if len([]rune(s.Prompt)) > 32768 {
+			a.clearRunProgress(r.ID)
 			v.State = "failed"
 			v.Output = "上游结果超过 32768 字符"
 		} else if s.Node == "local" {
-			text, e := a.callLocal(ctx, s)
+			var onActivity func(int)
+			if s.Action != "health" {
+				stepName := s.Name
+				runID := r.ID
+				onActivity = func(int) {
+					a.recordStepOutput(runID, stepName)
+				}
+			}
+			text, e := a.callLocalWithActivity(ctx, s, onActivity)
+			a.clearRunProgress(r.ID)
 			v.Output = text
 			v.State = "success"
 			if e != nil {
