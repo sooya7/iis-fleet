@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 )
 
@@ -39,7 +40,7 @@ func quiet(c *exec.Cmd) {
 		c.SysProcAttr = &windows.SysProcAttr{}
 	}
 	c.SysProcAttr.HideWindow = true
-	c.SysProcAttr.CreationFlags = windows.CREATE_NO_WINDOW
+	c.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
 }
 func alert(s string)              { user.NewProc("MessageBoxW").Call(0, ptr(s), ptr(title), 0x40) }
 func appDir() string              { return filepath.Join(os.Getenv("LOCALAPPDATA"), "iis", "Fleet") }
@@ -229,10 +230,10 @@ func browse() (string, error) {
 }
 
 // npm may expose only a .cmd shim. Text from the user travels over stdin.
-func nativeCmd(ctx context.Context, bin string, args []string) (*exec.Cmd, error) {
+func nativeCmd(bin string, args []string) (*exec.Cmd, error) {
 	ext := strings.ToLower(filepath.Ext(bin))
 	if ext != ".cmd" && ext != ".bat" {
-		return exec.CommandContext(ctx, bin, args...), nil
+		return exec.Command(bin, args...), nil
 	}
 	parts := []string{}
 	for _, s := range append([]string{bin}, args...) {
@@ -245,7 +246,215 @@ func nativeCmd(ctx context.Context, bin string, args []string) (*exec.Cmd, error
 	if e != nil {
 		return nil, e
 	}
-	c := exec.CommandContext(ctx, filepath.Join(system, "cmd.exe"))
+	c := exec.Command(filepath.Join(system, "cmd.exe"))
 	c.SysProcAttr = &windows.SysProcAttr{CmdLine: "cmd.exe /D /V:OFF /S /C \"" + strings.Join(parts, " ") + "\""}
 	return c, nil
+}
+
+type windowsJobOps struct {
+	createJob        func() (windows.Handle, error)
+	configureJob     func(job windows.Handle) error
+	openProcess      func(pid uint32) (windows.Handle, error)
+	assignToJob      func(job, proc windows.Handle) error
+	resumeProcess    func(pid uint32) error
+	terminateJob     func(job windows.Handle, code uint32) error
+	terminateOne     func(proc windows.Handle, code uint32) error
+	closeHandle      func(h windows.Handle) error
+	errorWaitTimeout time.Duration
+}
+
+const (
+	winStillActive          uint32 = 259
+	defaultWinErrorWaitTime        = 500 * time.Millisecond
+)
+
+func resumeWindowsProcess(pid uint32) error {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(snap)
+
+	var te windows.ThreadEntry32
+	te.Size = uint32(unsafe.Sizeof(te))
+	if err := windows.Thread32First(snap, &te); err != nil {
+		return err
+	}
+	resumed := 0
+	for {
+		if te.OwnerProcessID == pid {
+			th, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, te.ThreadID)
+			if err != nil {
+				return err
+			}
+			_, resumeErr := windows.ResumeThread(th)
+			_ = windows.CloseHandle(th)
+			if resumeErr != nil {
+				return resumeErr
+			}
+			resumed++
+		}
+		if err := windows.Thread32Next(snap, &te); err != nil {
+			if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+				break
+			}
+			return err
+		}
+	}
+	if resumed == 0 {
+		return errors.New("未找到待恢复的主线程")
+	}
+	return nil
+}
+
+func waitBounded(waitCh <-chan error, timeout time.Duration) (error, bool) {
+	if timeout <= 0 {
+		timeout = defaultWinErrorWaitTime
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-waitCh:
+		return err, true
+	case <-timer.C:
+		return nil, false
+	}
+}
+
+func waitCmdBounded(cmd *exec.Cmd, timeout time.Duration) {
+	ch := make(chan error, 1)
+	go func() {
+		ch <- cmd.Wait()
+	}()
+	_, _ = waitBounded(ch, timeout)
+}
+
+var defaultWindowsJobOps = windowsJobOps{
+	createJob: func() (windows.Handle, error) {
+		return windows.CreateJobObject(nil, nil)
+	},
+	configureJob: func(job windows.Handle) error {
+		var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+		info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+		_, err := windows.SetInformationJobObject(
+			job,
+			windows.JobObjectExtendedLimitInformation,
+			uintptr(unsafe.Pointer(&info)),
+			uint32(unsafe.Sizeof(info)),
+		)
+		return err
+	},
+	openProcess: func(pid uint32) (windows.Handle, error) {
+		return windows.OpenProcess(
+			windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION,
+			false,
+			pid,
+		)
+	},
+	assignToJob:      windows.AssignProcessToJobObject,
+	resumeProcess:    resumeWindowsProcess,
+	terminateJob:     windows.TerminateJobObject,
+	terminateOne:     windows.TerminateProcess,
+	closeHandle:      windows.CloseHandle,
+	errorWaitTimeout: defaultWinErrorWaitTime,
+}
+
+func runManagedCmd(ctx context.Context, cmd *exec.Cmd) error {
+	return runManagedCmdWithOps(ctx, cmd, defaultWindowsJobOps)
+}
+
+func runManagedCmdWithOps(ctx context.Context, cmd *exec.Cmd, ops windowsJobOps) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	job, err := ops.createJob()
+	if err != nil {
+		return &processScopeError{reason: "无法创建本机任务隔离作业对象", cause: err}
+	}
+	jobClosed := false
+	closeJob := func() {
+		if !jobClosed {
+			jobClosed = true
+			_ = ops.closeHandle(job)
+		}
+	}
+	defer closeJob()
+
+	if err := ops.configureJob(job); err != nil {
+		closeJob()
+		return &processScopeError{reason: "无法配置本机任务隔离作业对象", cause: err}
+	}
+
+	// Start the child suspended so Job Object ownership is established before
+	// any child code (or wrapper-spawned worker) can execute.
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &windows.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
+
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if cmd.Process == nil || cmd.Process.Pid <= 0 {
+		closeJob()
+		waitCmdBounded(cmd, ops.errorWaitTimeout)
+		return &processScopeError{reason: "无法确认本机任务进程归属：未获取到有效进程编号"}
+	}
+
+	// Go's os.Process keeps the process handle open until cmd.Wait() returns,
+	// so cmd.Process.Pid cannot be reused by Windows before cmd.Wait().
+	pid := uint32(cmd.Process.Pid)
+	procHandle, err := ops.openProcess(pid)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		closeJob()
+		waitCmdBounded(cmd, ops.errorWaitTimeout)
+		return &processScopeError{reason: "无法打开本机任务进程句柄以绑定作业对象", cause: err}
+	}
+
+	if assignErr := ops.assignToJob(job, procHandle); assignErr != nil {
+		// Fail closed without resuming the child so no CLI code runs outside the job.
+		_ = ops.terminateOne(procHandle, 1)
+		_ = ops.closeHandle(procHandle)
+		closeJob()
+		waitCmdBounded(cmd, ops.errorWaitTimeout)
+		return &processScopeError{reason: "无法将本机任务绑定到隔离作业对象", cause: assignErr}
+	}
+	_ = ops.closeHandle(procHandle)
+
+	if err := ctx.Err(); err != nil {
+		termErr := ops.terminateJob(job, 1)
+		closeJob()
+		waitCmdBounded(cmd, ops.errorWaitTimeout)
+		if termErr != nil {
+			return &processScopeError{reason: "终止本机任务作业对象失败", cause: termErr}
+		}
+		return err
+	}
+
+	if resumeErr := ops.resumeProcess(pid); resumeErr != nil {
+		_ = ops.terminateJob(job, 1)
+		closeJob()
+		waitCmdBounded(cmd, ops.errorWaitTimeout)
+		return &processScopeError{reason: "无法恢复本机任务进程执行", cause: resumeErr}
+	}
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
+	select {
+	case err := <-waitCh:
+		return err
+	case <-ctx.Done():
+		termErr := ops.terminateJob(job, 1)
+		closeJob()
+		if termErr != nil {
+			_, _ = waitBounded(waitCh, ops.errorWaitTimeout)
+			return &processScopeError{reason: "终止本机任务作业对象失败", cause: termErr}
+		}
+		<-waitCh
+		return ctx.Err()
+	}
 }

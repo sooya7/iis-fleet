@@ -32,6 +32,7 @@ type App struct {
 	token, host string
 	guard       sync.Mutex
 	chat        context.CancelFunc
+	chatTimeout time.Duration
 
 	workers map[string]context.CancelFunc
 	loops   map[string]context.CancelFunc

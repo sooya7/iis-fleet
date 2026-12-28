@@ -380,7 +380,7 @@ func (a *App) callLocal(ctx context.Context, s Step) (string, error) {
 		return "", errors.New("本机工作目录正忙，请稍后再试")
 	}
 	defer a.local.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(s.Timeout)*time.Second)
+	stepCtx, cancel := context.WithTimeout(ctx, time.Duration(s.Timeout)*time.Second)
 	defer cancel()
 	cwd, e := a.directory(s)
 	if e != nil {
@@ -430,7 +430,7 @@ func (a *App) callLocal(ctx context.Context, s Step) (string, error) {
 			args = append(args, "-")
 		}
 	}
-	cmd, e := nativeCmd(ctx, bin, args)
+	cmd, e := nativeCmd(bin, args)
 	if e != nil {
 		return "", e
 	}
@@ -440,9 +440,16 @@ func (a *App) callLocal(ctx context.Context, s Step) (string, error) {
 	cmd.WaitDelay = 2 * time.Second
 	out := &limited{max: 4 << 20}
 	cmd.Stdout = out
-	if e := cmd.Run(); e != nil {
+	if e := runManagedCmd(stepCtx, cmd); e != nil {
+		var scopeErr *processScopeError
+		if errors.As(e, &scopeErr) {
+			return "", e
+		}
 		if ctx.Err() != nil {
 			return "", ctx.Err()
+		}
+		if stepCtx.Err() != nil {
+			return "", stepCtx.Err()
 		}
 		return "", errors.New(s.Agent + " 运行失败，请检查版本、登录状态及模型设置")
 	}
