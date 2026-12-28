@@ -263,10 +263,7 @@ type windowsJobOps struct {
 	errorWaitTimeout time.Duration
 }
 
-const (
-	winStillActive          uint32 = 259
-	defaultWinErrorWaitTime        = 500 * time.Millisecond
-)
+const winStillActive uint32 = 259
 
 func resumeWindowsProcess(pid uint32) error {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
@@ -307,28 +304,6 @@ func resumeWindowsProcess(pid uint32) error {
 	return nil
 }
 
-func waitBounded(waitCh <-chan error, timeout time.Duration) (error, bool) {
-	if timeout <= 0 {
-		timeout = defaultWinErrorWaitTime
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case err := <-waitCh:
-		return err, true
-	case <-timer.C:
-		return nil, false
-	}
-}
-
-func waitCmdBounded(cmd *exec.Cmd, timeout time.Duration) {
-	ch := make(chan error, 1)
-	go func() {
-		ch <- cmd.Wait()
-	}()
-	_, _ = waitBounded(ch, timeout)
-}
-
 var defaultWindowsJobOps = windowsJobOps{
 	createJob: func() (windows.Handle, error) {
 		return windows.CreateJobObject(nil, nil)
@@ -356,7 +331,7 @@ var defaultWindowsJobOps = windowsJobOps{
 	terminateJob:     windows.TerminateJobObject,
 	terminateOne:     windows.TerminateProcess,
 	closeHandle:      windows.CloseHandle,
-	errorWaitTimeout: defaultWinErrorWaitTime,
+	errorWaitTimeout: defaultErrorWaitTimeout,
 }
 
 func runManagedCmd(ctx context.Context, cmd *exec.Cmd) error {

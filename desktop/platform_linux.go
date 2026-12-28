@@ -37,9 +37,10 @@ func nativeCmd(bin string, args []string) (*exec.Cmd, error) {
 }
 
 type linuxProcessOps struct {
-	getpgid     func(pid int) (int, error)
-	killpg      func(pgid int, sig syscall.Signal) error
-	gracePeriod time.Duration
+	getpgid          func(pid int) (int, error)
+	killpg           func(pgid int, sig syscall.Signal) error
+	gracePeriod      time.Duration
+	errorWaitTimeout time.Duration
 }
 
 var defaultLinuxProcessOps = linuxProcessOps{
@@ -47,7 +48,8 @@ var defaultLinuxProcessOps = linuxProcessOps{
 	killpg: func(pgid int, sig syscall.Signal) error {
 		return syscall.Kill(-pgid, sig)
 	},
-	gracePeriod: 400 * time.Millisecond,
+	gracePeriod:      400 * time.Millisecond,
+	errorWaitTimeout: defaultErrorWaitTimeout,
 }
 
 func runManagedCmd(ctx context.Context, cmd *exec.Cmd) error {
@@ -105,12 +107,12 @@ func runManagedCmdWithOps(ctx context.Context, cmd *exec.Cmd, ops linuxProcessOp
 
 func terminateProcessGroup(pgid int, waitCh <-chan error, ops linuxProcessOps) error {
 	if pgid <= 0 {
-		<-waitCh
+		_, _ = waitBounded(waitCh, ops.errorWaitTimeout)
 		return &processScopeError{reason: "无法确认本机任务进程组编号"}
 	}
 	err := ops.killpg(pgid, syscall.SIGTERM)
 	if err != nil && !errors.Is(err, syscall.ESRCH) {
-		<-waitCh
+		_, _ = waitBounded(waitCh, ops.errorWaitTimeout)
 		return &processScopeError{reason: "停止本机任务进程组失败", cause: err}
 	}
 
@@ -146,7 +148,7 @@ forceKill:
 	killErr := ops.killpg(pgid, syscall.SIGKILL)
 	if killErr != nil && !errors.Is(killErr, syscall.ESRCH) {
 		if !waited {
-			<-waitCh
+			_, _ = waitBounded(waitCh, ops.errorWaitTimeout)
 		}
 		return &processScopeError{reason: "强制终止本机任务进程组失败", cause: killErr}
 	}

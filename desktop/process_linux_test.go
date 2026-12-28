@@ -76,3 +76,136 @@ func TestLinuxUnconfirmedScopeDoesNotKillGroup(t *testing.T) {
 		t.Fatal("killpg must NOT be called when process group scope cannot be confirmed")
 	}
 }
+
+func TestLinuxTerminateGroupErrorReturnsBounded(t *testing.T) {
+	controlPID := startUnrelatedControlProcess(t, t.TempDir())
+
+	t.Run("sigterm_error_returns_bounded", func(t *testing.T) {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stateDir := t.TempDir()
+		stubPIDFile := filepath.Join(stateDir, "stub.pid")
+		childPIDFile := filepath.Join(stateDir, "child.pid")
+
+		cmd := exec.Command(exe, "-test.run=TestProcessTreeHelper")
+		cmd.Env = append(os.Environ(),
+			"FLEET_PROCESS_HELPER=stub",
+			"FLEET_STUB_MODE=block_ignore_term",
+			"FLEET_STUB_PID_FILE="+stubPIDFile,
+			"FLEET_CHILD_PID_FILE="+childPIDFile,
+		)
+
+		termErr := errors.New("killpg sigterm denied")
+		ops := defaultLinuxProcessOps
+		ops.errorWaitTimeout = 80 * time.Millisecond
+		ops.killpg = func(pgid int, sig syscall.Signal) error {
+			if sig == syscall.SIGTERM {
+				return termErr
+			}
+			return defaultLinuxProcessOps.killpg(pgid, sig)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- runManagedCmdWithOps(ctx, cmd, ops)
+		}()
+
+		stubPID := waitForPIDFile(t, stubPIDFile, 5*time.Second)
+		childPID := waitForPIDFile(t, childPIDFile, 5*time.Second)
+		t.Cleanup(func() {
+			_ = syscall.Kill(-stubPID, syscall.SIGKILL)
+			waitForProcessExit(t, "stub", stubPID, 2*time.Second)
+			waitForProcessExit(t, "child", childPID, 2*time.Second)
+		})
+
+		start := time.Now()
+		cancel()
+
+		var runErr error
+		select {
+		case runErr = <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("runManagedCmdWithOps blocked on <-waitCh after SIGTERM error")
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("expected bounded return after SIGTERM error, took %v", elapsed)
+		}
+		var scopeErr *processScopeError
+		if !errors.As(runErr, &scopeErr) || !errors.Is(runErr, termErr) {
+			t.Fatalf("expected processScopeError wrapping termErr, got %v", runErr)
+		}
+		if !isProcessAlive(controlPID) {
+			t.Fatalf("unrelated control process (pid=%d) was touched", controlPID)
+		}
+	})
+
+	t.Run("sigkill_error_returns_bounded", func(t *testing.T) {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stateDir := t.TempDir()
+		stubPIDFile := filepath.Join(stateDir, "stub.pid")
+		childPIDFile := filepath.Join(stateDir, "child.pid")
+
+		cmd := exec.Command(exe, "-test.run=TestProcessTreeHelper")
+		cmd.Env = append(os.Environ(),
+			"FLEET_PROCESS_HELPER=stub",
+			"FLEET_STUB_MODE=block_ignore_term",
+			"FLEET_STUB_PID_FILE="+stubPIDFile,
+			"FLEET_CHILD_PID_FILE="+childPIDFile,
+		)
+
+		killErr := errors.New("killpg sigkill denied")
+		ops := defaultLinuxProcessOps
+		ops.gracePeriod = 60 * time.Millisecond
+		ops.errorWaitTimeout = 80 * time.Millisecond
+		ops.killpg = func(pgid int, sig syscall.Signal) error {
+			if sig == syscall.SIGKILL {
+				return killErr
+			}
+			return defaultLinuxProcessOps.killpg(pgid, sig)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- runManagedCmdWithOps(ctx, cmd, ops)
+		}()
+
+		stubPID := waitForPIDFile(t, stubPIDFile, 5*time.Second)
+		childPID := waitForPIDFile(t, childPIDFile, 5*time.Second)
+		t.Cleanup(func() {
+			_ = syscall.Kill(-stubPID, syscall.SIGKILL)
+			waitForProcessExit(t, "stub", stubPID, 2*time.Second)
+			waitForProcessExit(t, "child", childPID, 2*time.Second)
+		})
+
+		start := time.Now()
+		cancel()
+
+		var runErr error
+		select {
+		case runErr = <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("runManagedCmdWithOps blocked on <-waitCh after SIGKILL error")
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("expected bounded return after SIGKILL error, took %v", elapsed)
+		}
+		var scopeErr *processScopeError
+		if !errors.As(runErr, &scopeErr) || !errors.Is(runErr, killErr) {
+			t.Fatalf("expected processScopeError wrapping killErr, got %v", runErr)
+		}
+		if !isProcessAlive(controlPID) {
+			t.Fatalf("unrelated control process (pid=%d) was touched", controlPID)
+		}
+	})
+}
