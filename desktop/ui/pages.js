@@ -1,8 +1,8 @@
 function field(name, label, value = "", extra = "", note = "") {
   return `<label class="field">${label}<input name="${name}" value="${esc(value)}" ${extra}>${note ? `<small>${esc(note)}</small>` : ""}</label>`
 }
-const select = (name, label, options, v) =>
-  `<label class="field">${label}<select name="${name}">${opts(options, v)}</select></label>`
+const select = (name, label, options, v, note = "") =>
+  `<label class="field">${label}<select name="${name}">${opts(options, v)}</select>${note ? `<small>${esc(note)}</small>` : ""}</label>`
 function toggle(name, label, value, help = "") {
   return `<label class="switch"><span>${label}${help ? `<small>${help}</small>` : ""}</span><input type="checkbox" name="${name}" ${value ? "checked" : ""}></label>`
 }
@@ -110,7 +110,7 @@ function hostPage() {
      )
      .join("") || "<p>未检测到支持的原生 Agent。</p>"
  }
- <div class="row spread footRow"><small>项目 · ${esc((n.projects || []).join("、"))}</small>${btn("health", "activity", "检查状态", "soft", k)}</div>
+ <div class="row spread footRow"><small>项目 · ${esc((n.projects || []).map((p) => `${p}（${projectCapabilityText(k, p)}）`).join("、"))}</small>${btn("health", "activity", "检查状态", "soft", k)}</div>
  </section>`
    })
    .join("")}</div>`
@@ -199,11 +199,19 @@ function stepForm(s, i) {
   const all = activeModels(state.nodes[s.Node]).filter(
     (a) => s.Action !== "version" || !a.startsWith("local."),
   )
-  let projects = state.nodes[s.Node]?.projects || ["desk"],
-    ask = s.Action === "ask"
+  const rawProjects = state.nodes[s.Node]?.projects || ["desk"],
+    ask = s.Action === "ask",
+    editable = canEdit(s.Node, s.Project) && !s.Agent.startsWith("local."),
+    mode = editable ? s.Mode : "plan",
+    modeNote = s.Agent.startsWith("local.")
+      ? ""
+      : editable
+        ? "当前项目：可编辑"
+        : "仅计划模式 · " + projectCapabilityText(s.Node, s.Project)
+  let projects = rawProjects.map((p) => [p, p + " · " + projectCapabilityText(s.Node, p)])
   const nodeOptions = Object.keys(state.nodes).map((k) => [k, nodeName(k)])
   if (!Object.hasOwn(state.nodes, s.Node)) nodeOptions.unshift([s.Node, s.Node + " · 未连接"])
-  if (!projects.includes(s.Project)) projects = [[s.Project, s.Project + " · 目录不可用"], ...projects]
+  if (!rawProjects.includes(s.Project)) projects.unshift([s.Project, s.Project + " · 目录不可用"])
   let prev = job.Steps.slice(0, i)
   return `<section class="panel step" data-step="${i}">
  <div class="row"><span class="num">${i + 1}</span><h2>步骤 ${i + 1}</h2><div class="push"></div>${i > 0 ? btn("up", "arrow-up", "", "icon small", i, "上移") : ""}${btn("cloneStep", "copy", "", "icon small", i, "复制步骤")}${job.Steps.length > 1 ? btn("removeStep", "trash-2", "", "icon small", i, "移除步骤") : ""}</div>
@@ -224,7 +232,7 @@ function stepForm(s, i) {
      ? `<label class="field">任务指令<textarea name="Prompt" rows="4" maxlength="32768" placeholder="原文交给指定的 Agent">${esc(s.Prompt)}</textarea></label>
  <div class="grid three">${select("Project", "工作目录", projects, s.Project)}
  ${field("Model", "指定模型", s.Model, 'placeholder="沿用 Agent 默认" ' + (s.Agent.startsWith("local.") ? "disabled" : ""))}
- ${select("Mode", "权限模式", [["plan", "分析 / 计划"], ...(canEdit(s.Node, s.Project) && !s.Agent.startsWith("local.") ? [["edit", "允许编辑"]] : [])], s.Mode)}</div>`
+ ${select("Mode", "权限模式", [["plan", "分析 / 计划"], ...(editable ? [["edit", "允许编辑"]] : [])], mode, modeNote)}</div>`
      : ""
  }
  <div class="deps">${field("Timeout", "超时（秒）", s.Timeout, 'type="number" min="1" max="14400"')}

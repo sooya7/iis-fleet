@@ -82,6 +82,23 @@ def binaries():
     return {a: shutil.which(a) for a in AGENTS}
 
 
+def project_edit(registered):
+    names = [k for k in registered if isinstance(k, str) and re.fullmatch(SAFE, k)]
+    allow = ROOT/'editable.json'
+    if not allow.exists():
+        return {k: False for k in names}
+    if allow.is_symlink() or not allow.is_file():
+        return {}
+    try:
+        raw = read(allow)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, list):
+        return {}
+    allowed = {x for x in raw if isinstance(x, str)}
+    return {k: (k != 'desk' and k in allowed) for k in names}
+
+
 def inventory():
     found = binaries()
     processes = {a:0 for a in AGENTS}
@@ -93,8 +110,10 @@ def inventory():
                     processes[name] += 1
         except OSError:
             pass
+    registered = list(projects())
     return dict(agents=[k for k,v in found.items() if v], adapters=sorted(adapters()), processes=processes,
-                projects=list(projects()), freeMiB=shutil.disk_usage(ROOT).free//1048576,
+                projects=registered, editable=project_edit(registered),
+                freeMiB=shutil.disk_usage(ROOT).free//1048576,
                 load1=round(os.getloadavg()[0],2))
 
 

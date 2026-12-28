@@ -112,7 +112,7 @@ func localNode() M {
 		}
 	}
 	_, e := exec.LookPath("ssh")
-	return M{"agents": found, "projects": []string{"desk"}, "os": runtime.GOOS, "arch": runtime.GOARCH, "cores": runtime.NumCPU(), "ssh": e == nil}
+	return M{"agents": found, "projects": []string{"desk"}, "editable": M{"desk": false}, "os": runtime.GOOS, "arch": runtime.GOARCH, "cores": runtime.NumCPU(), "ssh": e == nil}
 }
 func (a *App) rpc(ctx context.Context, alias string, request M, out any) error {
 	if !hostName.MatchString(alias) {
