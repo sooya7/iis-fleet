@@ -110,7 +110,7 @@ def inventory():
                     processes[name] += 1
         except OSError:
             pass
-    registered = list(projects())
+    registered = [k for k in projects() if isinstance(k, str) and re.fullmatch(SAFE, k)]
     return dict(agents=[k for k,v in found.items() if v], adapters=sorted(adapters()), processes=processes,
                 projects=registered, editable=project_edit(registered),
                 freeMiB=shutil.disk_usage(ROOT).free//1048576,
