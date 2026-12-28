@@ -17,10 +17,21 @@ import node
 
 SYNTHETIC_CLAUDE = """#!/usr/bin/env python3
 import json, os, pathlib, sys
+cwd_st = os.stat('.')
+open_fds = {}
+for name in os.listdir('/proc/self/fd'):
+    try:
+        open_fds[int(name)] = os.readlink(f'/proc/self/fd/{name}')
+    except OSError:
+        pass
 log_path = pathlib.Path.home() / 'cli_invocations.jsonl'
 record = {
     'argv': sys.argv[1:],
     'cwd': os.getcwd(),
+    'cwd_dev': cwd_st.st_dev,
+    'cwd_ino': cwd_st.st_ino,
+    'open_fds': sorted(open_fds.keys()),
+    'fd_targets': {str(k): v for k, v in open_fds.items()},
     'stdin': sys.stdin.read(),
 }
 with open(log_path, 'a', encoding='utf-8') as f:
@@ -559,6 +570,143 @@ class NodePermissionTests(unittest.TestCase):
 
         self.assertEqual(len(self.invocations()), count_before)
         self.assertFalse((self.work_ro / '.edited-marker').exists())
+
+    def test_popen_boundary_cwd_swap_pinned_to_verified_inode_no_fd_leak(self):
+        self.write_cfg('projects.json', {'demo': str(self.work_demo)})
+        self.write_cfg('editable.json', ['demo'])
+
+        def live_fds():
+            fds = set()
+            for name in os.listdir('/proc/self/fd'):
+                try:
+                    os.readlink(f'/proc/self/fd/{name}')
+                    fds.add(int(name))
+                except OSError:
+                    pass
+            return fds
+
+        env_patch = {
+            'HOME': str(self.home),
+            'PATH': f"{self.home / '.local/bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        }
+
+        # Case 1: Directory swapped right at the Popen boundary (after open_verified_cwd).
+        # Because execute() holds the verified dir_fd and enters it via fchdir(dir_fd),
+        # the real CLI runs strictly in the verified original inode, never the replacement inode,
+        # and neither parent nor child leaks dir_fd.
+        orig_st = os.stat(self.work_demo)
+        req, folder = self._dispatched_worker_req(project='demo', mode='edit')
+        moved_orig = self.home / 'work/demo-verified-moved'
+        real_popen = node.sp.Popen
+        swap_meta = {}
+
+        def swap_at_popen(*args, **kwargs):
+            self.work_demo.rename(moved_orig)
+            self.work_demo.mkdir(mode=0o700)
+            swap_meta['replacement_st'] = os.stat(self.work_demo)
+            return real_popen(*args, **kwargs)
+
+        with patch.object(node, 'ROOT', self.state_dir), \
+                patch.dict(os.environ, env_patch, clear=False), \
+                patch.object(node.sp, 'Popen', side_effect=swap_at_popen):
+            fds_before = live_fds()
+            node.worker(req)
+            fds_after = live_fds()
+
+        self.assertEqual(fds_after, fds_before, 'parent leaked file descriptors')
+        self.assertNotEqual(swap_meta['replacement_st'].st_ino, orig_st.st_ino)
+        result = json.loads((folder / 'result').read_text(encoding='utf-8'))
+        self.assertEqual(result['state'], 'success', result)
+        calls = self.invocations()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]['cwd_dev'], orig_st.st_dev)
+        self.assertEqual(calls[0]['cwd_ino'], orig_st.st_ino)
+        self.assertNotEqual(calls[0]['cwd_ino'], swap_meta['replacement_st'].st_ino)
+        self.assertTrue((moved_orig / '.edited-marker').exists())
+        self.assertFalse((self.work_demo / '.edited-marker').exists())
+        self.assertEqual(calls[0]['open_fds'], [0, 1, 2], f"child leaked fds: {calls[0]['fd_targets']}")
+
+        # Case 2: Directory swapped between verify_worker_scope and open_verified_cwd.
+        # open_verified_cwd must reject with PolicyError, 0 CLI invocations, and 0 FD leaks.
+        req2, folder2 = self._dispatched_worker_req(project='demo', mode='edit')
+        moved_second = self.home / 'work/demo-second-moved'
+        real_open_verified = node.open_verified_cwd
+
+        def swap_before_open(cwd, scope):
+            self.work_demo.rename(moved_second)
+            self.work_demo.mkdir(mode=0o700)
+            return real_open_verified(cwd, scope)
+
+        with patch.object(node, 'ROOT', self.state_dir), \
+                patch.dict(os.environ, env_patch, clear=False), \
+                patch.object(node, 'open_verified_cwd', side_effect=swap_before_open):
+            fds_before = live_fds()
+            node.worker(req2)
+            fds_after = live_fds()
+
+        self.assertEqual(fds_after, fds_before, 'parent leaked file descriptors on rejection')
+        result2 = json.loads((folder2 / 'result').read_text(encoding='utf-8'))
+        self.assertEqual(result2['state'], 'failed')
+        self.assertIn('workspace changed before start', result2['output'])
+        self.assertEqual(len(self.invocations()), 1)
+        self.assertFalse((self.work_demo / '.edited-marker').exists())
+
+    def test_inventory_truthful_for_unavailable_desk_and_readonly_project(self):
+        # Replace desk with a symlink and make registered 'app' read-only (0o500).
+        desk_path = self.state_dir / 'desk'
+        if desk_path.exists() and not desk_path.is_symlink():
+            desk_path.rmdir()
+        desk_path.symlink_to(self.work_demo)
+        self.work_ro.chmod(0o500)
+        self.addCleanup(lambda: self.work_ro.chmod(0o700))
+
+        # Exact review scenario: symlinked desk + read-only app listed in editable.json.
+        self.write_cfg('projects.json', {'app': str(self.work_ro)})
+        self.write_cfg('editable.json', ['app'])
+        inv = self.run_node({'op': 'inventory'})
+        self.assertEqual(inv['projects'], ['app'])
+        self.assertEqual(inv['editable'], {'app': False})
+
+        # Execution matches truthful inventory: desk fails, app edit fails, app plan succeeds.
+        res, _ = self.start_and_wait(self.make_job(project='desk', mode='plan'))
+        self.assertEqual(res['state'], 'failed')
+        self.assertIn('desk directory', res['output'])
+
+        res, _ = self.start_and_wait(self.make_job(project='app', mode='edit'))
+        self.assertEqual(res['state'], 'failed')
+        self.assertIn('not writable', res['output'])
+        self.assertEqual(self.invocations(), [])
+
+        res, _ = self.start_and_wait(self.make_job(project='app', mode='plan'))
+        self.assertEqual(res['state'], 'success', res)
+        self.assertEqual(len(self.invocations()), 1)
+
+        # Mixed valid/invalid entries + writable demo + read-only app + symlinked desk (PR #4 compat).
+        self.write_cfg('projects.json', {
+            'app': str(self.work_ro),
+            'demo': str(self.work_demo),
+            'bad_root': '/',
+            '../bad-alias': str(self.work_demo),
+        })
+        self.write_cfg('editable.json', ['app', 'demo', 'desk', 'bad_root', 123, None])
+        inv = self.run_node({'op': 'inventory'})
+        self.assertEqual(inv['projects'], ['app', 'demo'])
+        self.assertEqual(inv['editable'], {'app': False, 'demo': True})
+
+        res, _ = self.start_and_wait(self.make_job(project='demo', mode='edit'))
+        self.assertEqual(res['state'], 'success', res)
+        self.assertTrue((self.work_demo / '.edited-marker').exists())
+
+        # Corrupt editable.json stays fail-closed (editable: {}) and rejects all edits.
+        self.write_cfg('editable.json', '{corrupt', raw=True)
+        inv = self.run_node({'op': 'inventory'})
+        self.assertEqual(inv['projects'], ['app', 'demo'])
+        self.assertEqual(inv['editable'], {})
+        count_before = len(self.invocations())
+        res, _ = self.start_and_wait(self.make_job(project='demo', mode='edit'))
+        self.assertEqual(res['state'], 'failed')
+        self.assertIn('invalid JSON', res['output'])
+        self.assertEqual(len(self.invocations()), count_before)
 
 
 if __name__ == '__main__':

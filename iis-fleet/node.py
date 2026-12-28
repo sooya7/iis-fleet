@@ -172,8 +172,11 @@ def validate_desk_dir():
     try:
         st = os.lstat(desk)
     except FileNotFoundError:
-        desk.mkdir(mode=0o700, exist_ok=True)
-        st = os.lstat(desk)
+        try:
+            desk.mkdir(mode=0o700, exist_ok=True)
+            st = os.lstat(desk)
+        except OSError:
+            raise PolicyError('desk directory unavailable')
     except OSError:
         raise PolicyError('desk directory unavailable')
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
@@ -230,7 +233,7 @@ def validate_project_path(raw_path, require_write=False):
     return resolved, st
 
 
-def project_edit(registered):
+def project_edit(registered, resolved_projects=None):
     names = [k for k in registered if isinstance(k, str) and re.fullmatch(SAFE, k)]
     try:
         allowed = load_editable()
@@ -238,7 +241,14 @@ def project_edit(registered):
         return {}
     if allowed is None:
         return {k: False for k in names}
-    return {k: (k != 'desk' and k in allowed) for k in names}
+    result = {}
+    for k in names:
+        can_edit = k != 'desk' and k in allowed
+        if can_edit and resolved_projects is not None:
+            resolved = resolved_projects.get(k)
+            can_edit = resolved is not None and os.access(resolved, os.R_OK | os.W_OK | os.X_OK)
+        result[k] = can_edit
+    return result
 
 
 def inventory():
@@ -253,17 +263,24 @@ def inventory():
         except OSError:
             pass
     raw_projects = load_projects()
-    registered = ['desk']
+    registered = []
+    resolved_projects = {}
+    try:
+        validate_desk_dir()
+        registered.append('desk')
+    except PolicyError:
+        pass
     for k, v in raw_projects.items():
         if not isinstance(k, str) or not re.fullmatch(SAFE, k):
             continue
         try:
-            validate_project_path(v)
+            resolved, _ = validate_project_path(v)
         except PolicyError:
             continue
         registered.append(k)
+        resolved_projects[k] = resolved
     return dict(agents=[k for k,v in found.items() if v], adapters=sorted(adapters()), processes=processes,
-                projects=registered, editable=project_edit(registered),
+                projects=registered, editable=project_edit(registered, resolved_projects),
                 freeMiB=shutil.disk_usage(ROOT).free//1048576,
                 load1=round(os.getloadavg()[0],2))
 
@@ -324,8 +341,13 @@ def verify_worker_scope(job, expected_cwd, expected_scope):
     return current
 
 
-def verify_cwd_identity(cwd, scope):
-    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+def open_verified_cwd(cwd, scope):
+    flags = (
+        os.O_RDONLY
+        | getattr(os, 'O_DIRECTORY', 0)
+        | getattr(os, 'O_NOFOLLOW', 0)
+        | getattr(os, 'O_CLOEXEC', 0)
+    )
     try:
         fd = os.open(cwd, flags)
     except OSError:
@@ -334,8 +356,10 @@ def verify_cwd_identity(cwd, scope):
         st = os.fstat(fd)
         if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (scope['dev'], scope['ino']):
             raise PolicyError('workspace changed before start')
-    finally:
+    except Exception:
         os.close(fd)
+        raise
+    return fd
 
 
 def command(j, folder):
@@ -419,15 +443,31 @@ def execute(j, folder, cwd, scope=None):
     if j.get('action') == 'health':
         return 'success',json.dumps(inventory())
     args, payload = command(j,folder)
-    if scope is not None:
-        verify_cwd_identity(cwd, scope)
-    # Avoid blocking on a full stdin or retaining unbounded agent transcripts.
-    tail = bytearray()
-    with tempfile.TemporaryFile() as inp:
-        inp.write(payload)
-        inp.seek(0)
-        proc = sp.Popen(args, stdin=inp, stdout=sp.PIPE, stderr=sp.DEVNULL,
-                        cwd=cwd, start_new_session=True)
+    dir_fd = open_verified_cwd(cwd, scope) if scope is not None else None
+    try:
+        # Avoid blocking on a full stdin or retaining unbounded agent transcripts.
+        tail = bytearray()
+        with tempfile.TemporaryFile() as inp:
+            inp.write(payload)
+            inp.seek(0)
+            popen_kwargs = dict(
+                stdin=inp,
+                stdout=sp.PIPE,
+                stderr=sp.DEVNULL,
+                start_new_session=True,
+            )
+            if dir_fd is not None:
+                def _enter_verified_dir():
+                    os.fchdir(dir_fd)
+                    os.close(dir_fd)
+                popen_kwargs['pass_fds'] = (dir_fd,)
+                popen_kwargs['preexec_fn'] = _enter_verified_dir
+            else:
+                popen_kwargs['cwd'] = cwd
+            proc = sp.Popen(args, **popen_kwargs)
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
     def drain():
         while True:
             part = proc.stdout.read1(65536)
@@ -437,21 +477,25 @@ def execute(j, folder, cwd, scope=None):
             del tail[:-2097152]
     thread = threading.Thread(target=drain,daemon=True)
     thread.start()
-    end = time.monotonic()+j.get('timeout',900)
-    while proc.poll() is None:
-        cancelled = (folder/'cancel').exists()
-        if cancelled or time.monotonic() >= end:
-            for sig in [signal.SIGTERM,signal.SIGKILL]:
-                try:
-                    os.killpg(proc.pid,sig)
-                except ProcessLookupError:
-                    break
-                if sig == signal.SIGTERM:
-                    time.sleep(0.4)
-            proc.wait()
-            return ('cancelled' if cancelled else 'timeout'),''
-        time.sleep(.15)
-    thread.join(2)
+    try:
+        end = time.monotonic()+j.get('timeout',900)
+        while proc.poll() is None:
+            cancelled = (folder/'cancel').exists()
+            if cancelled or time.monotonic() >= end:
+                for sig in [signal.SIGTERM,signal.SIGKILL]:
+                    try:
+                        os.killpg(proc.pid,sig)
+                    except ProcessLookupError:
+                        break
+                    if sig == signal.SIGTERM:
+                        time.sleep(0.4)
+                proc.wait()
+                thread.join(2)
+                return ('cancelled' if cancelled else 'timeout'),''
+            time.sleep(.15)
+        thread.join(2)
+    finally:
+        proc.stdout.close()
     if proc.returncode:
         return 'failed','CLI exit '+str(proc.returncode)
     result = answer(j,folder,tail.decode(errors='replace'))
