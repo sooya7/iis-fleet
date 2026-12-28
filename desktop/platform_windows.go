@@ -21,6 +21,7 @@ const title = "Fleet · 私人工作台"
 
 var user = windows.NewLazySystemDLL("user32.dll")
 var shell = windows.NewLazySystemDLL("shell32.dll")
+var shcore = windows.NewLazySystemDLL("shcore.dll")
 var trayNotify = shell.NewProc("Shell_NotifyIconW")
 
 // Retain the few immutable captions used at the native API boundary.
@@ -86,17 +87,33 @@ func setStartup(v bool) error {
 const (
 	wmNull            = 0x0000
 	wmDestroy         = 0x0002
+	wmMove            = 0x0003
+	wmSize            = 0x0005
 	wmClose           = 0x0010
 	wmQueryEndSession = 0x0011
 	wmEndSession      = 0x0016
+	wmGetMinMaxInfo   = 0x0024
 	wmLButtonUp       = 0x0202
 	wmLButtonDblClk   = 0x0203
 	wmRButtonUp       = 0x0205
+	wmExitSizeMove    = 0x0232
+	wmDpiChanged      = 0x02E0
+
+	sizeRestored  = 0
+	sizeMinimized = 1
+	sizeMaximized = 2
 
 	swHide          = 0
 	swShowMaximized = 3
 	swShow          = 5
 	swRestore       = 9
+
+	swpNoZOrder   = 0x0004
+	swpNoActivate = 0x0010
+
+	monitorDefaultToNearest = 2
+	monitorInfoFlagPrimary  = 1
+	mdtEffectiveDPI         = 0
 
 	trayCallback = 0x8029
 	trayCmdOpen  = 1
@@ -115,18 +132,202 @@ const (
 	idYes           = 6
 )
 
+type winPoint struct {
+	X, Y int32
+}
+
+type winRect struct {
+	Left, Top, Right, Bottom int32
+}
+
+func (r winRect) toRect() Rect {
+	return Rect{
+		Left:   int(r.Left),
+		Top:    int(r.Top),
+		Right:  int(r.Right),
+		Bottom: int(r.Bottom),
+	}
+}
+
+type winMinMaxInfo struct {
+	PtReserved     winPoint
+	PtMaxSize      winPoint
+	PtMaxPosition  winPoint
+	PtMinTrackSize winPoint
+	PtMaxTrackSize winPoint
+}
+
+type winMonitorInfo struct {
+	Size    uint32
+	Monitor winRect
+	Work    winRect
+	Flags   uint32
+}
+
+func nativeSystemDPI() int {
+	proc := user.NewProc("GetDpiForSystem")
+	if proc.Find() == nil {
+		dpi, _, _ := proc.Call()
+		if dpi > 0 {
+			return normalizeDPI(int(dpi))
+		}
+	}
+	return baseDPI
+}
+
+func nativeMonitorDPI(hMon uintptr) int {
+	if hMon != 0 {
+		proc := shcore.NewProc("GetDpiForMonitor")
+		if proc.Find() == nil {
+			var dpiX, dpiY uint32
+			hr, _, _ := proc.Call(hMon, mdtEffectiveDPI, uintptr(unsafe.Pointer(&dpiX)), uintptr(unsafe.Pointer(&dpiY)))
+			if hr == 0 && dpiX > 0 {
+				return normalizeDPI(int(dpiX))
+			}
+		}
+	}
+	return nativeSystemDPI()
+}
+
+func nativeMonitorInfo(hMon uintptr) (MonitorInfo, bool) {
+	if hMon == 0 {
+		return MonitorInfo{}, false
+	}
+	var mi winMonitorInfo
+	mi.Size = uint32(unsafe.Sizeof(mi))
+	ok, _, _ := user.NewProc("GetMonitorInfoW").Call(hMon, uintptr(unsafe.Pointer(&mi)))
+	if ok == 0 {
+		return MonitorInfo{}, false
+	}
+	work := mi.Work.toRect()
+	if !work.Valid() {
+		return MonitorInfo{}, false
+	}
+	return MonitorInfo{
+		WorkArea: work,
+		DPI:      nativeMonitorDPI(hMon),
+		Primary:  mi.Flags&monitorInfoFlagPrimary != 0,
+	}, true
+}
+
+var (
+	enumMonitorsMu   sync.Mutex
+	enumMonitorsOnce sync.Once
+	enumMonitorsCB   uintptr
+	enumMonitorsOut  *[]MonitorInfo
+)
+
+func nativeEnumMonitors() []MonitorInfo {
+	enumMonitorsMu.Lock()
+	defer enumMonitorsMu.Unlock()
+	enumMonitorsOnce.Do(func() {
+		enumMonitorsCB = windows.NewCallback(func(hMon, hdc, lprc, data uintptr) uintptr {
+			if enumMonitorsOut != nil {
+				if info, ok := nativeMonitorInfo(hMon); ok {
+					*enumMonitorsOut = append(*enumMonitorsOut, info)
+				}
+			}
+			return 1
+		})
+	})
+	out := make([]MonitorInfo, 0, 2)
+	enumMonitorsOut = &out
+	defer func() { enumMonitorsOut = nil }()
+	user.NewProc("EnumDisplayMonitors").Call(0, 0, enumMonitorsCB, 0)
+	return out
+}
+
+func nativeMonitorForWindow(h uintptr) MonitorInfo {
+	if h != 0 {
+		hMon, _, _ := user.NewProc("MonitorFromWindow").Call(h, monitorDefaultToNearest)
+		if info, ok := nativeMonitorInfo(hMon); ok {
+			return info
+		}
+	}
+	_, primary := sanitizeMonitors(nativeEnumMonitors())
+	return primary
+}
+
+func nativeMonitorForRect(r Rect) MonitorInfo {
+	if r.Valid() {
+		rc := winRect{
+			Left:   int32(r.Left),
+			Top:    int32(r.Top),
+			Right:  int32(r.Right),
+			Bottom: int32(r.Bottom),
+		}
+		hMon, _, _ := user.NewProc("MonitorFromRect").Call(uintptr(unsafe.Pointer(&rc)), monitorDefaultToNearest)
+		if info, ok := nativeMonitorInfo(hMon); ok {
+			return info
+		}
+	}
+	_, primary := sanitizeMonitors(nativeEnumMonitors())
+	return primary
+}
+
+func nativeGetWindowRect(h uintptr) (Rect, bool) {
+	if h == 0 {
+		return Rect{}, false
+	}
+	var rc winRect
+	ok, _, _ := user.NewProc("GetWindowRect").Call(h, uintptr(unsafe.Pointer(&rc)))
+	if ok == 0 {
+		return Rect{}, false
+	}
+	r := rc.toRect()
+	return r, r.Valid()
+}
+
+func nativeSetWindowPos(h uintptr, x, y, w, hgt int, flags uintptr) {
+	if h == 0 || w <= 0 || hgt <= 0 {
+		return
+	}
+	user.NewProc("SetWindowPos").Call(
+		h,
+		0,
+		uintptr(int32(x)),
+		uintptr(int32(y)),
+		uintptr(int32(w)),
+		uintptr(int32(hgt)),
+		flags,
+	)
+}
+
+func nativeWindowDPI(h uintptr) int {
+	if h != 0 {
+		proc := user.NewProc("GetDpiForWindow")
+		if proc.Find() == nil {
+			dpi, _, _ := proc.Call(h)
+			if dpi > 0 {
+				return normalizeDPI(int(dpi))
+			}
+		}
+		hMon, _, _ := user.NewProc("MonitorFromWindow").Call(h, monitorDefaultToNearest)
+		if hMon != 0 {
+			return nativeMonitorDPI(hMon)
+		}
+	}
+	return nativeSystemDPI()
+}
+
 type windowsHostOps struct {
-	showWindow      func(h, cmd uintptr)
-	isIconic        func(h uintptr) bool
-	isZoomed        func(h uintptr) bool
-	isWindowVisible func(h uintptr) bool
-	setForeground   func(h uintptr)
-	postMessage     func(h, msg, wp, lp uintptr)
-	callWindowProc  func(prev, h, msg, wp, lp uintptr) uintptr
-	trackTrayMenu   func(h uintptr) uintptr
-	confirmQuit     func(h uintptr, work activeWorkSummary) bool
-	notifyTray      func(op uintptr) bool
-	destroyWindow   func(h uintptr)
+	showWindow       func(h, cmd uintptr)
+	isIconic         func(h uintptr) bool
+	isZoomed         func(h uintptr) bool
+	isWindowVisible  func(h uintptr) bool
+	setForeground    func(h uintptr)
+	postMessage      func(h, msg, wp, lp uintptr)
+	callWindowProc   func(prev, h, msg, wp, lp uintptr) uintptr
+	trackTrayMenu    func(h uintptr) uintptr
+	confirmQuit      func(h uintptr, work activeWorkSummary) bool
+	notifyTray       func(op uintptr) bool
+	destroyWindow    func(h uintptr)
+	getWindowRect    func(h uintptr) (Rect, bool)
+	setWindowPos     func(h uintptr, x, y, w, hgt int, flags uintptr)
+	getWindowDPI     func(h uintptr) int
+	enumMonitors     func() []MonitorInfo
+	monitorForWindow func(h uintptr) MonitorInfo
+	monitorForRect   func(r Rect) MonitorInfo
 }
 
 func nativeMessageBox(owner uintptr, text, caption *uint16, flags uint32) uintptr {
@@ -206,6 +407,12 @@ func defaultHostOps() windowsHostOps {
 			}
 			return confirmQuitWithBox(owner, work.confirmQuitPrompt(), nativeMessageBox)
 		},
+		getWindowRect:    nativeGetWindowRect,
+		setWindowPos:     nativeSetWindowPos,
+		getWindowDPI:     nativeWindowDPI,
+		enumMonitors:     nativeEnumMonitors,
+		monitorForWindow: nativeMonitorForWindow,
+		monitorForRect:   nativeMonitorForRect,
 	}
 }
 
@@ -242,13 +449,184 @@ func activateExisting() bool {
 }
 
 type windowsHost struct {
-	app        *App
-	ops        windowsHostOps
-	restart    uintptr
-	previous   uintptr
-	added      bool
-	quitting   bool
-	confirming bool
+	app          *App
+	ops          windowsHostOps
+	restart      uintptr
+	previous     uintptr
+	added        bool
+	quitting     bool
+	confirming   bool
+	applying       bool
+	pendingMonitor *MonitorInfo
+	normalBounds   Rect
+	normalDPI      int
+	maximized      bool
+	lastSaved      *WindowPlacement
+}
+
+func (h *windowsHost) destinationMonitorForRect(hwnd uintptr, r Rect) (MonitorInfo, bool) {
+	if h.ops.monitorForRect != nil {
+		if mon := h.ops.monitorForRect(r); mon.WorkArea.Valid() {
+			return mon, true
+		}
+	}
+	if h.ops.enumMonitors != nil {
+		if monitors := h.ops.enumMonitors(); len(monitors) > 0 {
+			validMonitors, primary := sanitizeMonitors(monitors)
+			if mon, ok := pickIntersectingMonitor(r, validMonitors); ok {
+				return mon, true
+			}
+			return primary, true
+		}
+	}
+	if h.ops.monitorForWindow != nil {
+		if mon := h.ops.monitorForWindow(hwnd); mon.WorkArea.Valid() {
+			return mon, true
+		}
+	}
+	return MonitorInfo{}, false
+}
+
+func (h *windowsHost) currentDPI(hwnd uintptr) int {
+	if h.ops.getWindowDPI != nil {
+		return normalizeDPI(h.ops.getWindowDPI(hwnd))
+	}
+	if h.normalDPI > 0 {
+		return normalizeDPI(h.normalDPI)
+	}
+	return baseDPI
+}
+
+func (h *windowsHost) captureNormalFromWindow(hwnd uintptr) {
+	if h.applying || hwnd == 0 || h.ops.getWindowRect == nil {
+		return
+	}
+	if h.ops.isIconic(hwnd) || h.ops.isZoomed(hwnd) || !h.ops.isWindowVisible(hwnd) {
+		return
+	}
+	r, ok := h.ops.getWindowRect(hwnd)
+	if !ok || !r.Valid() || absInt(r.Left) > maxAbsSavedCoord || absInt(r.Top) > maxAbsSavedCoord {
+		return
+	}
+	h.normalBounds = r
+	h.normalDPI = h.currentDPI(hwnd)
+	h.maximized = false
+}
+
+func (h *windowsHost) snapshotBeforeHideOrClose(hwnd uintptr) {
+	if h.applying || hwnd == 0 {
+		return
+	}
+	if h.ops.isZoomed(hwnd) {
+		h.maximized = true
+	} else if !h.ops.isIconic(hwnd) && h.ops.isWindowVisible(hwnd) {
+		h.captureNormalFromWindow(hwnd)
+	}
+	h.persistPlacement(hwnd)
+}
+
+func (h *windowsHost) persistPlacement(hwnd uintptr) {
+	if h.app == nil || h.applying {
+		return
+	}
+	if !h.normalBounds.Valid() {
+		h.captureNormalFromWindow(hwnd)
+		if !h.normalBounds.Valid() {
+			return
+		}
+	}
+	p := placementFromRect(h.normalBounds, h.normalDPI, h.maximized)
+	if h.lastSaved != nil && *h.lastSaved == p {
+		return
+	}
+	if h.app.saveWindowPlacement(p) == nil {
+		saved := p
+		h.lastSaved = &saved
+	}
+}
+
+func (h *windowsHost) applyInitialPlacement(hwnd uintptr, resolved ResolvedPlacement, background bool) {
+	if hwnd == 0 {
+		return
+	}
+	h.normalBounds = resolved.Bounds
+	h.normalDPI = normalizeDPI(resolved.DPI)
+	h.maximized = resolved.Maximized
+
+	h.applying = true
+	if h.ops.setWindowPos != nil && resolved.Bounds.Valid() {
+		h.ops.setWindowPos(hwnd, resolved.Bounds.Left, resolved.Bounds.Top, resolved.Bounds.Width(), resolved.Bounds.Height(), swpNoZOrder|swpNoActivate)
+	}
+	if background && h.added {
+		h.ops.showWindow(hwnd, swHide)
+	} else if resolved.Maximized {
+		h.ops.showWindow(hwnd, swShowMaximized)
+	} else {
+		h.ops.showWindow(hwnd, swShow)
+	}
+	h.applying = false
+}
+
+func (h *windowsHost) reveal(hwnd uintptr) {
+	if hwnd == 0 {
+		return
+	}
+	if h.ops.isIconic(hwnd) {
+		h.ops.showWindow(hwnd, swRestore)
+		if !h.ops.isZoomed(hwnd) {
+			h.ensureVisibleAfterReveal(hwnd, false)
+		}
+		h.ops.setForeground(hwnd)
+		return
+	}
+	wantMax := h.ops.isZoomed(hwnd) || (!h.ops.isWindowVisible(hwnd) && h.maximized)
+	if h.ensureVisibleAfterReveal(hwnd, wantMax) {
+		h.ops.setForeground(hwnd)
+		return
+	}
+	h.ops.showWindow(hwnd, revealCmd(false, wantMax))
+	h.ops.setForeground(hwnd)
+}
+
+func (h *windowsHost) ensureVisibleAfterReveal(hwnd uintptr, wantMax bool) bool {
+	if h.ops.enumMonitors == nil || h.ops.setWindowPos == nil {
+		return false
+	}
+	monitors := h.ops.enumMonitors()
+	if len(monitors) == 0 {
+		return false
+	}
+	refRect := h.normalBounds
+	refDPI := h.normalDPI
+	if !refRect.Valid() && h.ops.getWindowRect != nil {
+		if r, ok := h.ops.getWindowRect(hwnd); ok {
+			refRect = r
+			refDPI = h.currentDPI(hwnd)
+		}
+	}
+	if !refRect.Valid() {
+		return false
+	}
+	resolved, needsMove := ensureVisibleOnMonitors(refRect, refDPI, wantMax, monitors)
+	if !needsMove {
+		return false
+	}
+	h.applying = true
+	if wantMax && h.ops.isZoomed(hwnd) {
+		h.ops.showWindow(hwnd, swRestore)
+	}
+	h.ops.setWindowPos(hwnd, resolved.Bounds.Left, resolved.Bounds.Top, resolved.Bounds.Width(), resolved.Bounds.Height(), swpNoZOrder|swpNoActivate)
+	h.normalBounds = resolved.Bounds
+	h.normalDPI = resolved.DPI
+	h.maximized = wantMax
+	if wantMax {
+		h.ops.showWindow(hwnd, swShowMaximized)
+	} else {
+		h.ops.showWindow(hwnd, swShow)
+	}
+	h.applying = false
+	h.persistPlacement(hwnd)
+	return true
 }
 
 func (h *windowsHost) shouldQuit(hwnd uintptr) bool {
@@ -271,6 +649,12 @@ func (h *windowsHost) shouldQuit(hwnd uintptr) bool {
 	return confirmed
 }
 
+// lparamPtr converts a Win32 WndProc LPARAM (pointing to OS-managed memory)
+// into an unsafe.Pointer without triggering go vet's unsafeptr warning.
+func lparamPtr(lp uintptr) unsafe.Pointer {
+	return *(*unsafe.Pointer)(unsafe.Pointer(&lp))
+}
+
 func (h *windowsHost) wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 	if h.restart != 0 && msg == h.restart {
 		if h.ops.notifyTray != nil {
@@ -279,19 +663,100 @@ func (h *windowsHost) wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		return 0
 	}
 	switch msg {
+	case wmGetMinMaxInfo:
+		ret := h.ops.callWindowProc(h.previous, hwnd, msg, wp, lp)
+		if lp != 0 {
+			var mon MonitorInfo
+			hasMon := false
+			if h.pendingMonitor != nil && h.pendingMonitor.WorkArea.Valid() {
+				mon = *h.pendingMonitor
+				hasMon = true
+			} else if h.ops.monitorForWindow != nil {
+				mon = h.ops.monitorForWindow(hwnd)
+				hasMon = mon.WorkArea.Valid()
+			}
+			if hasMon {
+				minW, minH := minTrackSize(mon.WorkArea, mon.DPI)
+				mmi := (*winMinMaxInfo)(lparamPtr(lp))
+				mmi.PtMinTrackSize = winPoint{X: int32(minW), Y: int32(minH)}
+			}
+		}
+		return ret
+	case wmDpiChanged:
+		newDPI := normalizeDPI(int(wp & 0xFFFF))
+		if lp != 0 && !h.ops.isZoomed(hwnd) && !h.ops.isIconic(hwnd) {
+			suggested := (*winRect)(lparamPtr(lp)).toRect()
+			if suggested.Valid() && h.ops.setWindowPos != nil {
+				destMon, hasDest := h.destinationMonitorForRect(hwnd, suggested)
+				applied := suggested
+				if hasDest {
+					applied = fitSuggestedDPIRect(suggested, destMon.WorkArea)
+				}
+				h.applying = true
+				if hasDest {
+					mon := destMon
+					mon.DPI = newDPI
+					h.pendingMonitor = &mon
+				}
+				h.ops.setWindowPos(hwnd, applied.Left, applied.Top, applied.Width(), applied.Height(), swpNoZOrder|swpNoActivate)
+				h.pendingMonitor = nil
+				if h.ops.getWindowRect != nil {
+					if actual, ok := h.ops.getWindowRect(hwnd); ok && actual.Valid() &&
+						absInt(actual.Left) <= maxAbsSavedCoord && absInt(actual.Top) <= maxAbsSavedCoord {
+						applied = actual
+					}
+				}
+				h.normalBounds = applied
+				h.normalDPI = newDPI
+				h.maximized = false
+				h.applying = false
+				h.persistPlacement(hwnd)
+			}
+		}
+		return 0
+	case wmMove:
+		ret := h.ops.callWindowProc(h.previous, hwnd, msg, wp, lp)
+		h.captureNormalFromWindow(hwnd)
+		return ret
+	case wmSize:
+		ret := h.ops.callWindowProc(h.previous, hwnd, msg, wp, lp)
+		if !h.applying {
+			switch wp {
+			case sizeMaximized:
+				h.maximized = true
+				h.persistPlacement(hwnd)
+			case sizeRestored:
+				if h.ops.isWindowVisible(hwnd) {
+					wasMax := h.maximized
+					h.captureNormalFromWindow(hwnd)
+					if wasMax {
+						h.persistPlacement(hwnd)
+					}
+				}
+			case sizeMinimized:
+				// Preserve normalBounds and maximized state while minimized.
+			}
+		}
+		return ret
+	case wmExitSizeMove:
+		ret := h.ops.callWindowProc(h.previous, hwnd, msg, wp, lp)
+		h.captureNormalFromWindow(hwnd)
+		h.persistPlacement(hwnd)
+		return ret
 	case trayCallback:
 		switch lp {
 		case wmLButtonUp, wmLButtonDblClk:
-			revealWindow(hwnd, h.ops)
+			h.reveal(hwnd)
 		case wmRButtonUp:
 			if h.confirming || h.ops.trackTrayMenu == nil {
 				return 0
 			}
 			cmd := h.ops.trackTrayMenu(hwnd)
 			if cmd == trayCmdOpen {
-				revealWindow(hwnd, h.ops)
+				h.reveal(hwnd)
 			} else if cmd == trayCmdExit {
 				if h.shouldQuit(hwnd) {
+					h.snapshotBeforeHideOrClose(hwnd)
 					h.quitting = true
 					if h.ops.destroyWindow != nil {
 						h.ops.destroyWindow(hwnd)
@@ -303,19 +768,23 @@ func (h *windowsHost) wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 	case wmClose:
 		if !h.quitting {
 			if h.added && h.app != nil && h.app.settings().Tray {
+				h.snapshotBeforeHideOrClose(hwnd)
 				h.ops.showWindow(hwnd, swHide)
 				return 0
 			}
 			if !h.shouldQuit(hwnd) {
 				return 0
 			}
+			h.snapshotBeforeHideOrClose(hwnd)
 			h.quitting = true
 		}
 	case wmEndSession:
 		if wp != 0 {
+			h.snapshotBeforeHideOrClose(hwnd)
 			h.quitting = true
 		}
 	case wmDestroy:
+		h.persistPlacement(hwnd)
 		if h.ops.notifyTray != nil {
 			h.ops.notifyTray(nimDelete)
 		}
@@ -344,15 +813,14 @@ func showApp(a *App, url string) {
 		alert("未检测到 Microsoft Edge WebView2 运行时。请安装后重新启动 Fleet。")
 		return
 	}
-	sw, _, _ := user.NewProc("GetSystemMetrics").Call(0)
-	sh, _, _ := user.NewProc("GetSystemMetrics").Call(1)
+	saved, _ := a.loadWindowPlacement()
+	initial := resolveWindowPlacement(saved, nativeEnumMonitors())
 	w := view.NewWithOptions(view.WebViewOptions{DataPath: filepath.Join(a.dir, "WebView"), AutoFocus: true,
-		WindowOptions: view.WindowOptions{Title: title, Center: true, Width: min(1380, uint(sw)*91/100), Height: min(940, uint(sh)*88/100), IconId: 1}})
+		WindowOptions: view.WindowOptions{Title: title, Center: false, Width: uint(initial.Bounds.Width()), Height: uint(initial.Bounds.Height()), IconId: 1}})
 	if w == nil {
 		alert("WebView2 初始化失败。")
 		return
 	}
-	w.SetSize(820, 560, view.HintMin)
 	hwnd := uintptr(w.Window())
 	icon, _, _ := user.NewProc("SendMessageW").Call(hwnd, 0x7F, 1, 0)
 	if icon == 0 {
@@ -379,9 +847,8 @@ func showApp(a *App, url string) {
 	if host.previous != 0 {
 		host.added = notify(nimAdd)
 	}
-	if host.added && len(os.Args) > 1 && os.Args[1] == "--background" {
-		ops.showWindow(hwnd, swHide)
-	}
+	background := len(os.Args) > 1 && os.Args[1] == "--background"
+	host.applyInitialPlacement(hwnd, initial, background)
 	w.Navigate(url)
 	w.Run()
 	runtime.KeepAlive(item)
