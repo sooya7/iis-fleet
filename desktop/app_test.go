@@ -640,10 +640,11 @@ func TestRelinkProjectValidationAndPermissionReset(t *testing.T) {
 	}
 
 	// Reject reserved desk workspace and nonexistent project alias.
-	if err := a.relinkProject(Project{Name: "desk", Path: newDir, Edit: false}); err == nil {
+	expectOld := RelinkExpect{OldPath: oldCanonical, OldEdit: true, Revision: saved.Revision}
+	if err := a.relinkProject(Project{Name: "desk", Path: newDir, Edit: false}, expectOld); err == nil {
 		t.Fatal("expected relinkProject to reject reserved desk")
 	}
-	if err := a.relinkProject(Project{Name: "missing", Path: newDir, Edit: false}); err == nil {
+	if err := a.relinkProject(Project{Name: "missing", Path: newDir, Edit: false}, expectOld); err == nil {
 		t.Fatal("expected relinkProject to reject nonexistent project")
 	}
 
@@ -670,7 +671,7 @@ func TestRelinkProjectValidationAndPermissionReset(t *testing.T) {
 		if _, err := a.previewRelink(Project{Name: "work", Path: bad}); err == nil {
 			t.Fatalf("previewRelink accepted invalid path %q", bad)
 		}
-		if err := a.relinkProject(Project{Name: "work", Path: bad}); err == nil {
+		if err := a.relinkProject(Project{Name: "work", Path: bad}, expectOld); err == nil {
 			t.Fatalf("relinkProject accepted invalid path %q", bad)
 		}
 	}
@@ -686,7 +687,7 @@ func TestRelinkProjectValidationAndPermissionReset(t *testing.T) {
 		t.Fatalf("previewRelink failed: %v", err)
 	}
 	newCanonical, _ := filepath.EvalSymlinks(newDir)
-	if preview.Name != "work" || preview.OldPath != oldCanonical || preview.NewPath != newCanonical || !preview.OldEdit || preview.NewEdit {
+	if preview.Name != "work" || preview.OldPath != oldCanonical || preview.NewPath != newCanonical || !preview.OldEdit || preview.NewEdit || preview.Revision != saved.Revision {
 		t.Fatalf("unexpected preview: %+v", preview)
 	}
 	a.load("projects", "work", &saved)
@@ -695,7 +696,7 @@ func TestRelinkProjectValidationAndPermissionReset(t *testing.T) {
 	}
 
 	// Relink to moved directory defaulting Edit=false (must NOT transfer write permission).
-	if err := a.relinkProject(Project{Name: "work", Path: newDir}); err != nil {
+	if err := a.relinkProject(Project{Name: "work", Path: newDir}, RelinkExpect{OldPath: preview.OldPath, OldEdit: preview.OldEdit, Revision: preview.Revision}); err != nil {
 		t.Fatalf("relinkProject failed: %v", err)
 	}
 	a.load("projects", "work", &saved)
@@ -721,7 +722,11 @@ func TestRelinkProjectValidationAndPermissionReset(t *testing.T) {
 	}
 
 	// Explicit Edit=true on relink grants edit access to the new folder.
-	if err := a.relinkProject(Project{Name: "work", Path: newDir2, Edit: true}); err != nil {
+	preview2, err := a.previewRelink(Project{Name: "work", Path: newDir2, Edit: true})
+	if err != nil {
+		t.Fatalf("previewRelink for explicit edit failed: %v", err)
+	}
+	if err := a.relinkProject(Project{Name: "work", Path: newDir2, Edit: true}, RelinkExpect{OldPath: preview2.OldPath, OldEdit: preview2.OldEdit, Revision: preview2.Revision}); err != nil {
 		t.Fatalf("explicit edit relink failed: %v", err)
 	}
 	newCanonical2, _ := filepath.EvalSymlinks(newDir2)
@@ -756,8 +761,11 @@ func TestRelinkProjectActiveWorkBlockingAndRace(t *testing.T) {
 	if err := a.project(Project{Name: "other", Path: otherDir, Edit: false}, false); err != nil {
 		t.Fatal(err)
 	}
-	var before Project
+	var before, otherBefore Project
 	a.load("projects", "work", &before)
+	a.load("projects", "other", &otherBefore)
+	expectWork := RelinkExpect{OldPath: before.Path, OldEdit: before.Edit, Revision: before.Revision}
+	expectOther := RelinkExpect{OldPath: otherBefore.Path, OldEdit: otherBefore.Edit, Revision: otherBefore.Revision}
 
 	// 1. Active worker referencing "work" blocks previewRelink and relinkProject.
 	runID := id()
@@ -775,7 +783,7 @@ func TestRelinkProjectActiveWorkBlockingAndRace(t *testing.T) {
 	if _, err := a.previewRelink(Project{Name: "work", Path: newDir}); err == nil {
 		t.Fatal("expected previewRelink to reject while active worker uses project")
 	}
-	if err := a.relinkProject(Project{Name: "work", Path: newDir}); err == nil {
+	if err := a.relinkProject(Project{Name: "work", Path: newDir}, expectWork); err == nil {
 		t.Fatal("expected relinkProject to reject while active worker uses project")
 	}
 	var after Project
@@ -786,7 +794,7 @@ func TestRelinkProjectActiveWorkBlockingAndRace(t *testing.T) {
 
 	// Active worker on "work" does NOT block relinking unrelated project "other".
 	otherNew := t.TempDir()
-	if err := a.relinkProject(Project{Name: "other", Path: otherNew}); err != nil {
+	if err := a.relinkProject(Project{Name: "other", Path: otherNew}, expectOther); err != nil {
 		t.Fatalf("unrelated active worker should not block relinking other project: %v", err)
 	}
 	a.guard.Lock()
@@ -813,7 +821,7 @@ func TestRelinkProjectActiveWorkBlockingAndRace(t *testing.T) {
 	if l.Done != 1 || l.State != "queued" {
 		t.Fatalf("loop did not reach queued state: %+v", l)
 	}
-	if err := a.relinkProject(Project{Name: "work", Path: newDir}); err == nil {
+	if err := a.relinkProject(Project{Name: "work", Path: newDir}, expectWork); err == nil {
 		t.Fatal("expected relinkProject to reject while queued loop references project")
 	}
 	a.load("projects", "work", &after)
@@ -846,7 +854,7 @@ func TestRelinkProjectActiveWorkBlockingAndRace(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			relinkErr = a.relinkProject(Project{Name: "work", Path: newDir, Edit: false})
+			relinkErr = a.relinkProject(Project{Name: "work", Path: newDir, Edit: false}, expectWork)
 		}()
 		wg.Wait()
 		a.wg.Wait()
@@ -857,7 +865,7 @@ func TestRelinkProjectActiveWorkBlockingAndRace(t *testing.T) {
 		}
 		if relinkErr != nil {
 			// If start won the lock first, relink was blocked while worker was active; retrying now must succeed.
-			if err := a.relinkProject(Project{Name: "work", Path: newDir, Edit: false}); err != nil {
+			if err := a.relinkProject(Project{Name: "work", Path: newDir, Edit: false}, expectWork); err != nil {
 				t.Fatalf("relink after worker completion failed: %v", err)
 			}
 		}
@@ -866,5 +874,239 @@ func TestRelinkProjectActiveWorkBlockingAndRace(t *testing.T) {
 		if after.Path != newCanonical || after.Edit {
 			t.Fatalf("unexpected final project state after race: %+v", after)
 		}
+	}
+}
+
+func TestLoopUnaffectedByUnrelatedProjectRelink(t *testing.T) {
+	a := testApp(t)
+	a.loopUnit = 250 * time.Millisecond
+	a.loopPoll = 20 * time.Millisecond
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	dirBNew := t.TempDir()
+	if err := a.project(Project{Name: "proj-a", Path: dirA, Edit: false}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.project(Project{Name: "proj-b", Path: dirB, Edit: true}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Two-round local health loop for proj-a completes both rounds when unrelated proj-b is relinked in between.
+	loopA := Run{
+		ID:    id(),
+		Title: "health-proj-a",
+		Steps: []Step{{Name: "s1", Node: "local", Action: "health", Project: "proj-a"}},
+	}
+	if _, err := a.queueLoop(loopA, 2, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	var l Loop
+	for i := 0; i < 80; i++ {
+		a.load("loops", loopA.ID, &l)
+		if l.Done == 1 && l.State == "queued" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if l.Done != 1 || l.State != "queued" {
+		t.Fatalf("loopA did not reach queued after round 1: %+v", l)
+	}
+
+	// Active project proj-a is still denied while loopA is queued.
+	if _, err := a.previewRelink(Project{Name: "proj-a", Path: dirBNew}); err == nil {
+		t.Fatal("expected active project proj-a relink to remain denied")
+	}
+
+	// Unrelated project proj-b can be previewed and relinked between round 1 and round 2.
+	prevB, err := a.previewRelink(Project{Name: "proj-b", Path: dirBNew, Edit: false})
+	if err != nil {
+		t.Fatalf("previewRelink on unrelated proj-b failed: %v", err)
+	}
+	if err := a.relinkProject(Project{Name: "proj-b", Path: prevB.NewPath, Edit: prevB.NewEdit}, RelinkExpect{
+		OldPath: prevB.OldPath, OldEdit: prevB.OldEdit, Revision: prevB.Revision,
+	}); err != nil {
+		t.Fatalf("relinkProject on unrelated proj-b failed: %v", err)
+	}
+
+	// loopA must complete round 2 with state "success" (not "blocked").
+	for i := 0; i < 120; i++ {
+		a.load("loops", loopA.ID, &l)
+		if l.State != "queued" && l.State != "running" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if l.State != "success" || l.Done != 2 {
+		t.Fatalf("expected loopA to complete both rounds cleanly, got %+v", l)
+	}
+
+	// 2. Changes to a referenced project between rounds MUST still be caught and block the loop.
+	loopRef := Run{
+		ID:    id(),
+		Title: "health-proj-a-changed",
+		Steps: []Step{{Name: "s1", Node: "local", Action: "health", Project: "proj-a"}},
+	}
+	if _, err := a.queueLoop(loopRef, 2, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 80; i++ {
+		a.load("loops", loopRef.ID, &l)
+		if l.Done == 1 && l.State == "queued" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if l.Done != 1 || l.State != "queued" {
+		t.Fatalf("loopRef did not reach queued after round 1: %+v", l)
+	}
+	// Mutate referenced proj-a directly in DB to simulate config change.
+	var projA Project
+	a.load("projects", "proj-a", &projA)
+	projA.Edit = true
+	projA.Revision++
+	if err := a.save("projects", "proj-a", projA); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 120; i++ {
+		a.load("loops", loopRef.ID, &l)
+		if l.State != "queued" && l.State != "running" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if l.State != "blocked" || !strings.Contains(l.Reason, "配置已变更") {
+		t.Fatalf("expected referenced project change to block loop, got %+v", l)
+	}
+
+	// 3. Remote node setting (Alias) changes are detected for remote plans, while ignored for local-only plans.
+	localSteps := []Step{{Name: "s1", Node: "local", Action: "health", Project: "proj-a"}}
+	remoteSteps := []Step{{Name: "s1", Node: "alpha", Action: "health"}}
+	s := a.settings()
+	s.Alias = "ctrl-1"
+	if err := a.save("config", "settings", s); err != nil {
+		t.Fatal(err)
+	}
+	localBefore := string(a.loopSnapshot(localSteps))
+	remoteBefore := string(a.loopSnapshot(remoteSteps))
+	s.Alias = "ctrl-2"
+	if err := a.save("config", "settings", s); err != nil {
+		t.Fatal(err)
+	}
+	if string(a.loopSnapshot(localSteps)) != localBefore {
+		t.Fatal("local-only loop snapshot should not change when remote SSH alias changes")
+	}
+	if string(a.loopSnapshot(remoteSteps)) == remoteBefore {
+		t.Fatal("remote loop snapshot must detect remote SSH alias change")
+	}
+}
+
+func TestRelinkProjectStalePreviewRejected(t *testing.T) {
+	a := testApp(t)
+	oldDir := t.TempDir()
+	dirB := t.TempDir()
+	dirC := t.TempDir()
+	dirD := t.TempDir()
+	dirE := t.TempDir()
+
+	if err := a.project(Project{Name: "work", Path: oldDir, Edit: true}, false); err != nil {
+		t.Fatal(err)
+	}
+	canonicalC, _ := filepath.EvalSymlinks(dirC)
+
+	// Two windows both preview from the same initial state (old -> B and old -> C).
+	prev1, err := a.previewRelink(Project{Name: "work", Path: dirB, Edit: false})
+	if err != nil {
+		t.Fatalf("window 1 preview failed: %v", err)
+	}
+	prev2, err := a.previewRelink(Project{Name: "work", Path: dirC, Edit: false})
+	if err != nil {
+		t.Fatalf("window 2 preview failed: %v", err)
+	}
+
+	// Window 2 confirms old -> C first: succeeds.
+	if err := a.relinkProject(
+		Project{Name: prev2.Name, Path: prev2.NewPath, Edit: prev2.NewEdit},
+		RelinkExpect{OldPath: prev2.OldPath, OldEdit: prev2.OldEdit, Revision: prev2.Revision},
+	); err != nil {
+		t.Fatalf("window 2 relink failed: %v", err)
+	}
+
+	// Window 1 confirms stale old -> B: must be rejected without overwriting C and ask for a fresh preview.
+	err = a.relinkProject(
+		Project{Name: prev1.Name, Path: prev1.NewPath, Edit: prev1.NewEdit},
+		RelinkExpect{OldPath: prev1.OldPath, OldEdit: prev1.OldEdit, Revision: prev1.Revision},
+	)
+	if err == nil || !strings.Contains(err.Error(), "重新预览") {
+		t.Fatalf("expected stale preview rejection asking for fresh preview, got: %v", err)
+	}
+	var saved Project
+	a.load("projects", "work", &saved)
+	if saved.Path != canonicalC || saved.Edit {
+		t.Fatalf("stale confirmation overwrote C: %+v", saved)
+	}
+
+	// Missing Expected precondition via API is also rejected without overwriting C.
+	if _, err := a.api(context.Background(), "relinkProject", input{
+		Project: Project{Name: "work", Path: dirB, Edit: false},
+	}); err == nil || !strings.Contains(err.Error(), "重新预览") {
+		t.Fatalf("expected missing Expected to be rejected, got: %v", err)
+	}
+	a.load("projects", "work", &saved)
+	if saved.Path != canonicalC {
+		t.Fatalf("missing Expected overwrote C: %+v", saved)
+	}
+
+	// Edit permission toggle via project() also invalidates an earlier preview.
+	prevBeforeEdit, err := a.previewRelink(Project{Name: "work", Path: dirD, Edit: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.project(Project{Name: "work", Path: canonicalC, Edit: true}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.relinkProject(
+		Project{Name: prevBeforeEdit.Name, Path: prevBeforeEdit.NewPath, Edit: prevBeforeEdit.NewEdit},
+		RelinkExpect{OldPath: prevBeforeEdit.OldPath, OldEdit: prevBeforeEdit.OldEdit, Revision: prevBeforeEdit.Revision},
+	); err == nil || !strings.Contains(err.Error(), "重新预览") {
+		t.Fatalf("expected edit toggle to invalidate earlier preview, got: %v", err)
+	}
+
+	// Concurrent two-goroutine race from the same preview: exactly one succeeds, the other gets stale rejection.
+	prevRaceD, err := a.previewRelink(Project{Name: "work", Path: dirD, Edit: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevRaceE, err := a.previewRelink(Project{Name: "work", Path: dirE, Edit: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	var errD, errE error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		errD = a.relinkProject(
+			Project{Name: prevRaceD.Name, Path: prevRaceD.NewPath, Edit: prevRaceD.NewEdit},
+			RelinkExpect{OldPath: prevRaceD.OldPath, OldEdit: prevRaceD.OldEdit, Revision: prevRaceD.Revision},
+		)
+	}()
+	go func() {
+		defer wg.Done()
+		errE = a.relinkProject(
+			Project{Name: prevRaceE.Name, Path: prevRaceE.NewPath, Edit: prevRaceE.NewEdit},
+			RelinkExpect{OldPath: prevRaceE.OldPath, OldEdit: prevRaceE.OldEdit, Revision: prevRaceE.Revision},
+		)
+	}()
+	wg.Wait()
+	if (errD == nil) == (errE == nil) {
+		t.Fatalf("expected exactly one concurrent relink to succeed, got errD=%v errE=%v", errD, errE)
+	}
+	loserErr := errD
+	if loserErr == nil {
+		loserErr = errE
+	}
+	if !strings.Contains(loserErr.Error(), "重新预览") {
+		t.Fatalf("expected losing concurrent relink to ask for fresh preview, got: %v", loserErr)
 	}
 }

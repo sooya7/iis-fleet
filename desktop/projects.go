@@ -10,11 +10,19 @@ import (
 type Project struct {
 	Name, Path string
 	Edit       bool
+	Revision   int64 `json:",omitempty"`
+}
+
+type RelinkExpect struct {
+	OldPath  string
+	OldEdit  bool
+	Revision int64
 }
 
 type RelinkPreview struct {
 	Name, OldPath, NewPath string
 	OldEdit, NewEdit       bool
+	Revision               int64
 }
 
 func projectPath(raw string) (string, error) {
@@ -107,6 +115,8 @@ func (a *App) project(p Project, remove bool) error {
 	if e != nil {
 		return e
 	}
+	var existing Project
+	hasExisting := a.load("projects", p.Name, &existing)
 	for _, row := range entries[Project](a, "projects") {
 		if strings.EqualFold(row.Name, p.Name) && row.Name != p.Name {
 			return errors.New("该代号已存在")
@@ -116,6 +126,11 @@ func (a *App) project(p Project, remove bool) error {
 		}
 	}
 	p.Path = real
+	if hasExisting {
+		p.Revision = existing.Revision + 1
+	} else {
+		p.Revision = 1
+	}
 	return a.save("projects", p.Name, p)
 }
 func (a *App) validateRelinkLocked(p Project) (Project, string, error) {
@@ -143,26 +158,31 @@ func (a *App) previewRelink(p Project) (RelinkPreview, error) {
 		return RelinkPreview{}, e
 	}
 	return RelinkPreview{
-		Name:    existing.Name,
-		OldPath: existing.Path,
-		NewPath: real,
-		OldEdit: existing.Edit,
-		NewEdit: p.Edit,
+		Name:     existing.Name,
+		OldPath:  existing.Path,
+		NewPath:  real,
+		OldEdit:  existing.Edit,
+		NewEdit:  p.Edit,
+		Revision: existing.Revision,
 	}, nil
 }
-func (a *App) relinkProject(p Project) error {
+func (a *App) relinkProject(p Project, expected RelinkExpect) error {
 	a.guard.Lock()
 	defer a.guard.Unlock()
 	existing, real, e := a.validateRelinkLocked(p)
 	if e != nil {
 		return e
 	}
+	if expected.OldPath == "" || expected.OldPath != existing.Path || expected.OldEdit != existing.Edit || expected.Revision != existing.Revision {
+		return errors.New("该项目配置已变更，当前预览已失效，请重新预览后再确认")
+	}
 	// Never silently transfer write permission from the previous directory:
 	// always apply the explicit Edit choice (defaulting to false / read-only).
 	updated := Project{
-		Name: existing.Name,
-		Path: real,
-		Edit: p.Edit,
+		Name:     existing.Name,
+		Path:     real,
+		Edit:     p.Edit,
+		Revision: existing.Revision + 1,
 	}
 	return a.save("projects", existing.Name, updated)
 }

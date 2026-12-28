@@ -93,9 +93,15 @@ async function projectAction(act, x) {
 </div>
 <p>保留原代号，已有流程模板和任务记录无需重建。不会移动、重命名、复制或修改原目录与新目录中的任何文件。</p>`,
       async () => {
-        await api("relinkProject", {
-          Project: { Name: preview.Name, Path: preview.NewPath, Edit: preview.NewEdit },
-        })
+        try {
+          await api("relinkProject", {
+            Project: { Name: preview.Name, Path: preview.NewPath, Edit: preview.NewEdit },
+            Expected: { OldPath: preview.OldPath, OldEdit: preview.OldEdit, Revision: preview.Revision },
+          })
+        } catch (e) {
+          await updated().catch(() => {})
+          throw e
+        }
         await updated()
         toast("项目目录已重新关联")
       },

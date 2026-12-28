@@ -32,6 +32,7 @@ type input struct {
 	Carry                          bool
 	ID, Text, Key, Op, Alias, Base string
 	Project                        Project
+	Expected                       *RelinkExpect
 	Config                         Settings
 	Remove                         bool
 	Memory                         Entry
@@ -63,7 +64,10 @@ func (a *App) api(ctx context.Context, op string, q input) (any, error) {
 	case "previewRelink":
 		return a.previewRelink(q.Project)
 	case "relinkProject":
-		return true, a.relinkProject(q.Project)
+		if q.Expected == nil {
+			return nil, errors.New("该项目配置已变更，当前预览已失效，请重新预览后再确认")
+		}
+		return true, a.relinkProject(q.Project, *q.Expected)
 	case "browse":
 		return browse()
 	case "diagnose":

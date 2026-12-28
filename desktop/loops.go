@@ -15,6 +15,35 @@ type Loop struct {
 	Carry                           bool
 }
 
+func (a *App) loopSnapshot(steps []Step) []byte {
+	type projState struct {
+		Exists  bool
+		Project Project
+	}
+	type snap struct {
+		UsesRemote bool
+		Alias      string
+		Projects   map[string]projState
+	}
+	s := snap{Projects: map[string]projState{}}
+	for _, st := range steps {
+		if st.Node != "local" {
+			s.UsesRemote = true
+		} else if st.Project != "" && st.Project != "desk" {
+			if _, seen := s.Projects[st.Project]; !seen {
+				var p Project
+				ok := a.load("projects", st.Project, &p)
+				s.Projects[st.Project] = projState{Exists: ok, Project: p}
+			}
+		}
+	}
+	if s.UsesRemote {
+		s.Alias = a.settings().Alias
+	}
+	b, _ := json.Marshal(s)
+	return b
+}
+
 func (a *App) queueLoop(r Run, rounds, minutes int, carry bool) (string, error) {
 	if e := checkRun(&r); e != nil {
 		return "", e
@@ -50,8 +79,15 @@ func (a *App) queueLoop(r Run, rounds, minutes int, carry bool) (string, error) 
 	a.loops[l.ID] = cancel
 	a.loopProjects[l.ID] = localProjects(r.Steps)
 	a.wg.Add(1)
-	prevSettings := a.settings().Alias
-	profile, _ := json.Marshal(entries[Project](a, "projects"))
+	profile := a.loopSnapshot(r.Steps)
+	unit := a.loopUnit
+	if unit <= 0 {
+		unit = time.Minute
+	}
+	poll := a.loopPoll
+	if poll <= 0 {
+		poll = time.Second
+	}
 	go func() {
 		defer a.wg.Done()
 		defer func() {
@@ -68,8 +104,8 @@ func (a *App) queueLoop(r Run, rounds, minutes int, carry bool) (string, error) 
 				finish("cancelled", "已停止后续轮次")
 				return
 			}
-			current, _ := json.Marshal(entries[Project](a, "projects"))
-			if prevSettings != a.settings().Alias || string(profile) != string(current) {
+			current := a.loopSnapshot(r.Steps)
+			if string(profile) != string(current) {
 				finish("blocked", "配置已变更，请重新检查流程")
 				return
 			}
@@ -107,7 +143,7 @@ func (a *App) queueLoop(r Run, rounds, minutes int, carry bool) (string, error) 
 				}
 				select {
 				case <-ctx.Done():
-				case <-time.After(time.Second):
+				case <-time.After(poll):
 				}
 			}
 			if done.State != "success" {
@@ -120,14 +156,14 @@ func (a *App) queueLoop(r Run, rounds, minutes int, carry bool) (string, error) 
 				return
 			}
 			output = done.Results[run.Steps[len(run.Steps)-1].Name].Output
-			l.Next = now() + int64(l.Every)*60000
+			l.Next = now() + int64(l.Every)*unit.Milliseconds()
 			l.State = "queued"
 			if e := a.save("loops", l.ID, l); e != nil {
 				return
 			}
 			select {
 			case <-ctx.Done():
-			case <-time.After(time.Duration(l.Every) * time.Minute):
+			case <-time.After(time.Duration(l.Every) * unit):
 			}
 		}
 	}()

@@ -61,6 +61,7 @@ def run():
         browser=pw.chromium.launch(**launch_kwargs)
         p=None
         proc=None
+        current_url=''
         errors=[]
         bin_dir=Path(tmp)/"bin"
         bin_dir.mkdir()
@@ -133,9 +134,10 @@ sys.exit(1)
         fake_ssh.chmod(0o700)
         env=dict(os.environ,FLEET_TEST_DIR=tmp,PATH=str(bin_dir)+":"+os.environ['PATH'])
         def boot():
-            nonlocal p,proc
+            nonlocal p,proc,current_url
             proc=subprocess.Popen([os.environ.get('FLEET_DEV','/tmp/fleet-dev')],env=env,stdout=subprocess.PIPE,text=True)
             url=proc.stdout.readline().strip()
+            current_url=url
             p=browser.new_page(viewport={'width':1320,'height':820})
             p.set_default_timeout(4000)
             p.on('pageerror',lambda e:errors.append(str(e)))
@@ -536,9 +538,47 @@ sys.exit(1)
             click('confirm')
             expect(p.locator('#dialog')).to_contain_text('已完成',timeout=6500)
             click('close')
+            # Two-window concurrent relink regression: window 1 previews moved->B, window 2 previews moved->C,
+            # window 2 confirms C, then window 1's stale confirmation (B) is rejected without overwriting C.
+            stale_b_dir=Path(tmp).parent/('relink-b-'+Path(tmp).name)
+            fresh_c_dir=Path(tmp).parent/('relink-c-'+Path(tmp).name)
+            stale_b_dir.mkdir();fresh_c_dir.mkdir()
+            stale_b_real=str(stale_b_dir.resolve())
+            fresh_c_real=str(fresh_c_dir.resolve())
+            go('hosts')
+            p2=browser.new_page(viewport={'width':1320,'height':820})
+            p2.set_default_timeout(4000)
+            p2.on('pageerror',lambda e:errors.append(str(e)))
+            try:
+                p2.goto(current_url)
+                p2.locator('#prompt').wait_for()
+                p2.locator('#side .nav[data-arg="hosts"]').click()
+                relink_row2=p2.locator('.projectList .agentRow[data-project="relink-work"]')
+                expect(relink_row2).to_contain_text(moved_real)
+                # Window 1 opens relink preview moved -> B
+                relink_row.locator('[data-act="relinkProject"]').click()
+                p.locator('#dialog [name=Path]').fill(stale_b_real)
+                click('reviewRelink')
+                expect(p.locator('#dialog')).to_contain_text('新目录：'+stale_b_real)
+                # Window 2 opens relink preview moved -> C and confirms C
+                relink_row2.locator('[data-act="relinkProject"]').click()
+                p2.locator('#dialog [name=Path]').fill(fresh_c_real)
+                p2.locator('[data-act="reviewRelink"]').first.click()
+                expect(p2.locator('#dialog')).to_contain_text('新目录：'+fresh_c_real)
+                p2.locator('[data-act="confirm"]').first.click()
+                expect(p2.locator('#toast')).to_contain_text('项目目录已重新关联')
+                expect(relink_row2).to_contain_text(fresh_c_real)
+                # Window 1 now confirms its stale preview (B): must be rejected and refresh to C
+                click('confirm')
+                expect(p.locator('#toast')).to_contain_text('重新预览')
+                expect(relink_row).to_contain_text(fresh_c_real)
+                assert stale_b_real not in relink_row.inner_text()
+            finally:
+                p2.close()
             go('hosts');relink_row.locator('[data-act="dropProject"]').click();click('confirm')
             (orig_dir/'old-marker.txt').unlink();orig_dir.rmdir()
             (moved_dir/'new-marker.txt').unlink();moved_dir.rmdir()
+            stale_b_dir.rmdir();fresh_c_dir.rmdir()
             for w,h in [(840,580),(1280,780),(1920,1080)]:
                 p.set_viewport_size(dict(width=w,height=h))
                 for tab in ['chat','hosts','settings','memory','build','runs']:

@@ -37,6 +37,8 @@ type App struct {
 	workers      map[string]context.CancelFunc
 	loops        map[string]context.CancelFunc
 	loopProjects map[string]map[string]bool
+	loopUnit     time.Duration
+	loopPoll     time.Duration
 	local        sync.Mutex
 	syncer  sync.Mutex
 	quit    context.Context
