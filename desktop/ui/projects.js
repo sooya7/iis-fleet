@@ -70,7 +70,7 @@ async function projectAction(act, x) {
       "<p>源文件保持原样。之前的流程模板需要重新指定目录。</p>",
       async () => {
         await api("project", { Project: { Name: x }, Remove: true })
-        await updated()
+        await updated(0)
       },
       "移除",
       true,
@@ -99,16 +99,17 @@ async function projectAction(act, x) {
             Expected: { OldPath: preview.OldPath, OldEdit: preview.OldEdit, Revision: preview.Revision },
           })
         } catch (e) {
-          await updated().catch(() => {})
+          await updated(0).catch(() => {})
           throw e
         }
-        await updated()
+        await updated(0)
         toast("项目目录已重新关联")
       },
       "确认关联",
     )
   }
   if (act === "saveProject") {
+    const seq = modalSeq
     const val = (k) => $("#dialog [name=" + k + "]")
     const p = {
       Name: val("ProjectName").value.trim(),
@@ -116,7 +117,7 @@ async function projectAction(act, x) {
       Edit: val("Edit").checked,
     }
     await api("project", { Project: p })
-    await updated()
+    await updated(seq)
     toast("项目已保存")
   }
 }
