@@ -474,6 +474,10 @@ function validateJob() {
 }
 function reviewJob() {
   validateJob()
+  const localPath = (s) =>
+    s.Node === "local" && s.Project !== "desk"
+      ? state.projects.find((p) => p.Name === s.Project)?.Path || ""
+      : ""
   const rows =
     loopWarning() +
     job.Steps.map(
@@ -481,6 +485,7 @@ function reviewJob() {
         s,
         i,
       ) => `<div class="review"><b>${i + 1} · ${esc(nodeName(s.Node))} / ${esc(s.Agent ? agentName(s.Agent) : "状态检查")} · ${esc(s.Project)}</b>
+ ${localPath(s) ? `<small>目录 · ${esc(localPath(s))}</small>` : ""}
  <small>${s.Action === "ask" ? esc(s.Model || "默认模型") + " · " + (s.Mode === "edit" ? "已允许编辑" : "计划模式") : s.Action === "health" ? "节点状态" : "CLI 版本"} · ${s.Timeout} 秒</small>
  ${s.After.length ? `<small>等待 ${esc(s.After.join("、"))}</small>` : ""}
  ${s.Include.length ? `<small>传入 ${esc(s.Include.join("、"))} 的文本结果</small>` : ""}
