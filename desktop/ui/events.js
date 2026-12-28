@@ -438,7 +438,16 @@ async function tick() {
     if ((live() < before || !live()) && !busy) {
       await load()
       sidebar()
-      if (tab === "chat" && !draft) renderChat()
+      if (tab === "chat") {
+        if (!draft) renderChat()
+        else {
+          const thread = $("#stream .thread")
+          if (thread) {
+            thread.innerHTML = `${state.messages.length === 120 ? btn("history", "history", "更早的消息", "soft earlier") : ""}${state.messages.length ? state.messages.map(message).join("") : welcome()}<div id="typing"></div>`
+            scrollChat()
+          }
+        }
+      }
     }
     if (tab === "runs") $("#runRows").innerHTML = runRows()
     if ($("#rail")) $("#rail").innerHTML = rail()

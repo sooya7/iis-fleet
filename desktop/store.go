@@ -25,6 +25,8 @@ type Entry struct {
 	ID, Role, Text, Model, State string
 	At                           int64
 	Pinned                       bool
+	RunID                        string    `json:",omitempty"`
+	Brief                        *RunBrief `json:",omitempty"`
 }
 type App struct {
 	db          *bolt.DB
@@ -62,7 +64,7 @@ func openApp(dir string) (*App, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &App{db: db, dir: dir, token: id() + id(), loops: map[string]context.CancelFunc{}, workers: map[string]context.CancelFunc{}, quit: ctx, stop: cancel}
 	e = db.Update(func(t *bolt.Tx) error {
-		for _, name := range []string{"config", "messages", "memory", "runs", "templates", "projects", "loops"} {
+		for _, name := range []string{"config", "messages", "memory", "runs", "templates", "projects", "loops", "briefs"} {
 			if _, e := t.CreateBucketIfNotExists([]byte(name)); e != nil {
 				return e
 			}
@@ -91,7 +93,7 @@ func openApp(dir string) (*App, error) {
 		if r.State == "running" || r.State == "queued" {
 			r.State = "uncertain"
 			r.Error = "上次退出时尚未确认结果，可核对远端回执。"
-			a.save("runs", r.ID, r)
+			a.recordRunBrief(&r)
 		}
 	}
 	return a, nil

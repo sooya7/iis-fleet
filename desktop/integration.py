@@ -66,7 +66,20 @@ def run():
         bin_dir.mkdir()
         for app in ("codex","agy","opencode","claude"):
             target=bin_dir/app
-            target.write_text("#!/bin/sh\necho test-version\n")
+            if app=="claude":
+                target.write_text("""#!/usr/bin/env python3
+import json, sys
+if "--version" in sys.argv:
+    print("test-version")
+    sys.exit(0)
+prompt = sys.stdin.read()
+if "FAIL_STEP_MARKER" in prompt:
+    sys.stderr.write("RAW_ERR_SECRET_MARKER_8821\\n")
+    sys.exit(1)
+print(json.dumps({"result": "SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741 completed"}))
+""")
+            else:
+                target.write_text("#!/bin/sh\necho test-version\n")
             target.chmod(0o700)
         fake_ssh=bin_dir/"ssh"
         fake_ssh.write_text("""#!/usr/bin/env python3
@@ -315,7 +328,16 @@ sys.exit(1)
             expect(p.locator('#toast')).to_have_text('已保存为模板')
             click('review');click('confirm')
             expect(p.locator('dialog')).to_contain_text('已完成',timeout=6500)
+            first_run_id=p.locator('#dialog').get_attribute('data-run')
+            assert first_run_id,'missing data-run on detail dialog'
             click('resultChat');expect(p.locator('#prompt')).to_have_value(__import__('re').compile('请帮我看一下'))
+            # Concise clickable local run brief appears in persistent chat and opens exact run
+            expect(p.locator('.runBrief[data-arg="'+first_run_id+'"]')).to_contain_text('已完成')
+            expect(p.locator('.runBrief[data-arg="'+first_run_id+'"]')).to_contain_text('共 2/2 步成功')
+            p.locator('.runBrief[data-arg="'+first_run_id+'"]').click()
+            expect(p.locator('#dialog')).to_be_visible()
+            assert p.locator('#dialog').get_attribute('data-run')==first_run_id
+            click('close')
             go('runs');click('detail','#runRows');click('reuse')
             assert p.locator('.step').count()==2
             p.locator('#loopYes').check();click('review')
@@ -324,6 +346,59 @@ sys.exit(1)
             expect(p.locator('.cycle')).to_contain_text('1 / 2',timeout=6000)
             click('stopLoop');click('confirm')
             expect(p.locator('.cycle')).to_contain_text('已取消',timeout=5000)
+            # Real UI workflow with synthetic output privacy marker: never in chat brief or model calls, inspectable on demand in detail
+            calls_before_brief=len(calls)
+            go('build');click('reset')
+            p.locator('#jobTitle').fill('隐私检查任务')
+            p.locator('[data-step="0"] [name=Agent]').select_option('claude')
+            p.locator('[data-step="0"] [name=Prompt]').fill('请检查当前状态')
+            click('review');click('confirm')
+            expect(p.locator('dialog')).to_contain_text('已完成',timeout=6500)
+            privacy_run_id=p.locator('#dialog').get_attribute('data-run')
+            click('close')
+            go('chat')
+            expect(p.locator('.runBrief[data-arg="'+privacy_run_id+'"]')).to_contain_text('隐私检查任务')
+            expect(p.locator('.runBrief[data-arg="'+privacy_run_id+'"]')).to_contain_text('共 1/1 步成功')
+            assert 'SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741' not in p.locator('#stream').inner_text()
+            assert len(calls)==calls_before_brief,'run brief must not call external model'
+            p.locator('.runBrief[data-arg="'+privacy_run_id+'"]').click()
+            expect(p.locator('#dialog')).to_be_visible()
+            assert p.locator('#dialog').get_attribute('data-run')==privacy_run_id
+            expect(p.locator('#dialog')).to_contain_text('SYNTHETIC_OUTPUT_PRIVACY_MARKER_7741')
+            click('close')
+            # Real UI failing 2-step workflow: truthful failure brief with first failing step number/status and no raw secret leak
+            go('build');click('reset')
+            p.locator('#jobTitle').fill('两步异常测试')
+            p.locator('[data-step="0"] [name=Action]').select_option('health')
+            click('addStep')
+            p.locator('[data-step="1"] [name=Agent]').select_option('claude')
+            p.locator('[data-step="1"] [name=Prompt]').fill('trigger FAIL_STEP_MARKER')
+            p.locator('[data-step="1"] [name=dep0]').select_option('after')
+            click('review');click('confirm')
+            expect(p.locator('dialog')).to_contain_text('失败',timeout=6500)
+            fail_run_id=p.locator('#dialog').get_attribute('data-run')
+            click('close')
+            go('chat')
+            fail_brief=p.locator('.runBrief[data-arg="'+fail_run_id+'"]')
+            expect(fail_brief).to_contain_text('两步异常测试')
+            expect(fail_brief).to_contain_text('失败')
+            expect(fail_brief).to_contain_text('1/2 步成功')
+            expect(fail_brief).to_contain_text('首个异常：第 2 步（失败）')
+            assert 'FAIL_STEP_MARKER' not in p.locator('#stream').inner_text()
+            assert 'RAW_ERR_SECRET_MARKER_8821' not in p.locator('#stream').inner_text()
+            brief_count_before_reload=p.locator('.runBrief').count()
+            if os.environ.get('FLEET_SCREENSHOT_DIR'):
+                Path(os.environ['FLEET_SCREENSHOT_DIR']).mkdir(parents=True,exist_ok=True)
+                p.screenshot(path=str(Path(os.environ['FLEET_SCREENSHOT_DIR'])/'chat-run-briefs-light.png'))
+            fail_brief.click()
+            expect(p.locator('#dialog')).to_be_visible()
+            assert p.locator('#dialog').get_attribute('data-run')==fail_run_id
+            if os.environ.get('FLEET_SCREENSHOT_DIR'):
+                p.screenshot(path=str(Path(os.environ['FLEET_SCREENSHOT_DIR'])/'chat-run-brief-detail.png'))
+            click('close')
+            # Reload preserves exact brief count without duplicates
+            p.reload();p.locator('#prompt').wait_for()
+            assert p.locator('.runBrief').count()==brief_count_before_reload
             go('settings')
             p.locator('[name=Theme]').select_option('dark');click('saveSettings')
             expect(p.locator('html')).to_have_attribute('data-theme','dark')

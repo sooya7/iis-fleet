@@ -44,7 +44,7 @@ func status(rows map[string]Result) string {
 			}
 		case "success":
 		default:
-			st = "uncertain"
+			unknown = true
 		}
 	}
 	if active {
@@ -129,11 +129,9 @@ func (a *App) spawn(r Run, resume bool) {
 				r.State = "cancelled"
 			}
 		} else {
-			r.State = status(r.Results)
+			r.State = normalizeRunState(status(r.Results))
 		}
-		a.persist(&r)
-		labels := map[string]string{"success": "已完成", "failed": "未完成", "uncertain": "待核对", "cancelled": "已取消", "running": "执行中"}
-		a.entry("messages", "event", fmt.Sprintf("任务「%s」%s · %s", r.Title, labels[r.State], r.ID[:8]))
+		a.recordRunBrief(&r)
 	}()
 }
 func (a *App) remoteJob(ctx context.Context, r *Run, steps []Step, key string, resume bool) error {

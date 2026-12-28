@@ -47,6 +47,9 @@ type Run struct {
 	At, Updated                            int64
 	Steps                                  []Step
 	Results                                map[string]Result
+	LoopID                                 string `json:",omitempty"`
+	ScheduleKey                            string `json:",omitempty"`
+	BriefedState                           string `json:",omitempty"`
 }
 type Receipt struct {
 	Run   string
