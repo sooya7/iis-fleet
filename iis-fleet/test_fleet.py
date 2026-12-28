@@ -150,3 +150,57 @@ class Tests(unittest.TestCase):
             with patch.object(fleet,'transport',return_value=dict(state='success',output='recovered')) as transport:
                 self.assertTrue(fleet.monitor(job))
                 self.assertEqual(transport.call_args.args[1]['op'],'get')
+
+    def test_project_edit_capabilities(self):
+        state_dir=self.base/'alpha'/'.local/state/iis-fleet'
+        work_ok=self.base/'alpha'/'work-ok'
+        work_ro=self.base/'alpha'/'work-ro'
+        work_ok.mkdir()
+        work_ro.mkdir()
+        node.write(state_dir/'projects.json',{
+            'app':str(work_ok),
+            'docs':str(work_ro),
+            '/srv/misconfigured/path':str(work_ok),
+            '../bad-alias':str(work_ro),
+            'bad name':str(work_ro),
+        })
+
+        # Missing editable.json -> all vetted registered projects explicitly read-only, no paths/malformed names
+        inv=self.cli('nodes','alpha')['alpha']
+        self.assertEqual(inv['projects'],['desk','app','docs'])
+        self.assertEqual(inv['editable'],{'desk':False,'app':False,'docs':False})
+        serialized=json.dumps(inv)
+        self.assertNotIn(str(work_ok),serialized)
+        self.assertNotIn('/srv/misconfigured/path',serialized)
+        self.assertNotIn('../bad-alias',serialized)
+        self.assertNotIn('bad name',serialized)
+
+        # Allowlist with registered, desk, unregistered, path, and non-string entries
+        node.write(state_dir/'editable.json',['app','desk','unregistered-secret','/etc/passwd','/srv/misconfigured/path',123,None])
+        inv=self.cli('nodes','alpha')['alpha']
+        self.assertEqual(inv['projects'],['desk','app','docs'])
+        self.assertEqual(inv['editable'],{'desk':False,'app':True,'docs':False})
+        serialized=json.dumps(inv)
+        self.assertNotIn('unregistered-secret',serialized)
+        self.assertNotIn('/etc/passwd',serialized)
+        self.assertNotIn('/srv/misconfigured/path',serialized)
+        self.assertNotIn(str(work_ok),serialized)
+
+        # Server-side enforcement remains unchanged: allowlisted edits succeed, denied/desk rejected
+        ok_run=self.cli('run','-',plan={'a':task(host='alpha',project='app',mode='edit')})
+        self.assertEqual(ok_run['steps']['a']['state'],'success')
+        denied_run=self.cli('run','-',plan={'a':task(host='alpha',project='docs',mode='edit')},rc=1)
+        self.assertEqual(denied_run['steps']['a']['state'],'failed')
+        desk_run=self.cli('run','-',plan={'a':task(host='alpha',project='desk',mode='edit')},rc=1)
+        self.assertEqual(desk_run['steps']['a']['state'],'failed')
+
+        # Malformed editable.json (invalid JSON or wrong JSON type) -> fails closed without breaking inventory/planning
+        (state_dir/'editable.json').write_text('{bad json')
+        inv=self.cli('nodes','alpha')['alpha']
+        self.assertEqual(inv['projects'],['desk','app','docs'])
+        self.assertEqual(inv['editable'],{})
+        node.write(state_dir/'editable.json',{'app':True})
+        inv=self.cli('nodes','alpha')['alpha']
+        self.assertEqual(inv['editable'],{})
+        plan_run=self.cli('run','-',plan={'a':task(host='alpha',project='app',mode='plan')})
+        self.assertEqual(plan_run['steps']['a']['state'],'success')

@@ -395,8 +395,13 @@ document.addEventListener("change", (e) => {
     $("#runRows").innerHTML = runRows()
   }
   if (tab === "build" && e.target.closest(".step")) {
+    const step = e.target.closest(".step").dataset.step,
+      name = e.target.name
     readSteps()
-    if (e.target.tagName === "SELECT") render()
+    if (e.target.tagName === "SELECT") {
+      render()
+      if (name) $(`.step[data-step="${step}"] [name="${name}"]`)?.focus()
+    }
   }
 })
 document.addEventListener("keydown", (e) => {

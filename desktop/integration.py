@@ -85,6 +85,46 @@ if alias == "host-alpha":
     elif req["op"] == "list":
         print(json.dumps([]))
     sys.exit(0)
+if alias == "mock-ctrl":
+    assert sys.argv[-1] == "cd /opt/iis-fleet && python3 desktop_bridge.py"
+    if req["op"] == "nodes":
+        print(json.dumps({
+            "alpha": {
+                "agents": ["agy"],
+                "adapters": [],
+                "processes": {"agy": 0},
+                "projects": ["desk", "editable-app", "readonly-app"],
+                "editable": {"desk": False, "editable-app": True, "readonly-app": False, "unregistered-secret": True},
+                "freeMiB": 2048,
+                "load1": 0.12
+            },
+            "legacy": {
+                "agents": ["agy"],
+                "adapters": [],
+                "processes": {"agy": 0},
+                "projects": ["desk", "old-app"],
+                "freeMiB": 1024,
+                "load1": 0.05
+            },
+            "badcap": {
+                "agents": ["agy"],
+                "adapters": [],
+                "processes": {"agy": 0},
+                "projects": ["desk", "broken-app"],
+                "editable": {"broken-app": "yes"},
+                "freeMiB": 1024,
+                "load1": 0.02
+            },
+            "offline": {
+                "state": "uncertain",
+                "output": "SSH/runner unavailable"
+            }
+        }))
+    elif req["op"] == "list":
+        print("[]")
+    else:
+        sys.exit(1)
+    sys.exit(0)
 sys.exit(1)
 """)
         fake_ssh.chmod(0o700)
@@ -300,6 +340,66 @@ sys.exit(1)
             click('close');click('export');click('confirm');expect(p.locator('dialog')).to_contain_text('导出完成')
             click('close')
             assert len(list(Path(tmp).glob('Fleet-*.json')))==1
+            go('settings')
+            p.locator('[name=Alias]').fill('mock-ctrl')
+            click('connect')
+            expect(p.locator('#toast')).to_contain_text('已连接并保存控制端',timeout=5000)
+            go('hosts')
+            expect(p.locator('.hosts')).to_contain_text('editable-app（可编辑）')
+            expect(p.locator('.hosts')).to_contain_text('readonly-app（只读）')
+            expect(p.locator('.hosts')).to_contain_text('old-app（状态未知）')
+            expect(p.locator('.hosts')).to_contain_text('broken-app（状态未知）')
+            assert 'unregistered-secret' not in p.locator('.hosts').inner_text()
+            if os.environ.get('FLEET_SCREENSHOT_DIR'):
+                p.screenshot(path=str(Path(os.environ['FLEET_SCREENSHOT_DIR'])/'hosts-capabilities.png'))
+            # Local deliberately editable project keeps working
+            local_edit_dir=Path(tmp).parent/('edit-'+Path(tmp).name)
+            local_edit_dir.mkdir()
+            click('addProject')
+            p.locator('[name=ProjectName]').fill('local-edit')
+            p.locator('[name=Path]').fill(str(local_edit_dir))
+            p.locator('#dialog [name=Edit]').check()
+            click('saveProject')
+            expect(p.locator('.projectList')).to_contain_text('local-edit')
+            go('build');click('reset')
+            p.locator('[name=Project]').select_option('local-edit')
+            expect(p.locator('[name=Project] option[value="local-edit"]')).to_have_text('local-edit · 可编辑')
+            expect(p.locator('[name=Mode] option[value="edit"]')).to_have_count(1)
+            p.locator('[name=Mode]').select_option('edit')
+            expect(p.locator('[name=Mode]')).to_have_value('edit')
+            # Remote editable project shows eligibility, switching to read-only resets edit to plan
+            p.locator('[name=Node]').select_option('alpha')
+            expect(p.locator('[name=Project] option[value="desk"]')).to_have_text('desk · 只读')
+            expect(p.locator('[name=Project] option[value="editable-app"]')).to_have_text('editable-app · 可编辑')
+            expect(p.locator('[name=Project] option[value="readonly-app"]')).to_have_text('readonly-app · 只读')
+            p.locator('[name=Project]').select_option('editable-app')
+            expect(p.locator('[name=Mode] option[value="edit"]')).to_have_count(1)
+            p.locator('[name=Mode]').select_option('edit')
+            expect(p.locator('[name=Mode]')).to_have_value('edit')
+            if os.environ.get('FLEET_SCREENSHOT_DIR'):
+                p.screenshot(path=str(Path(os.environ['FLEET_SCREENSHOT_DIR'])/'builder-editable.png'))
+            p.locator('[name=Project]').select_option('readonly-app')
+            expect(p.locator('[name=Mode]')).to_have_value('plan')
+            expect(p.locator('[name=Mode] option[value="edit"]')).to_have_count(0)
+            expect(p.locator('.step')).to_contain_text('仅计划模式 · 只读')
+            if os.environ.get('FLEET_SCREENSHOT_DIR'):
+                p.screenshot(path=str(Path(os.environ['FLEET_SCREENSHOT_DIR'])/'builder-readonly.png'))
+            # Legacy runner (missing editable map) and malformed capability remain explicitly plan-only
+            p.locator('[name=Node]').select_option('legacy')
+            p.locator('[name=Project]').select_option('old-app')
+            expect(p.locator('[name=Project] option[value="old-app"]')).to_have_text('old-app · 状态未知')
+            expect(p.locator('[name=Mode]')).to_have_value('plan')
+            expect(p.locator('[name=Mode] option[value="edit"]')).to_have_count(0)
+            expect(p.locator('.step')).to_contain_text('仅计划模式 · 状态未知')
+            if os.environ.get('FLEET_SCREENSHOT_DIR'):
+                p.screenshot(path=str(Path(os.environ['FLEET_SCREENSHOT_DIR'])/'builder-unknown.png'))
+            p.locator('[name=Node]').select_option('badcap')
+            p.locator('[name=Project]').select_option('broken-app')
+            expect(p.locator('[name=Project] option[value="broken-app"]')).to_have_text('broken-app · 状态未知')
+            expect(p.locator('[name=Mode]')).to_have_value('plan')
+            expect(p.locator('[name=Mode] option[value="edit"]')).to_have_count(0)
+            go('hosts');click('dropProject');click('confirm')
+            local_edit_dir.rmdir()
             for w,h in [(840,580),(1280,780),(1920,1080)]:
                 p.set_viewport_size(dict(width=w,height=h))
                 for tab in ['chat','hosts','settings','memory','build','runs']:

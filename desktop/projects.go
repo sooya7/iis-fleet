@@ -82,9 +82,12 @@ func (a *App) directory(s Step) (string, error) {
 func (a *App) localInfo() M {
 	m := localNode()
 	names := []string{"desk"}
+	editable := M{"desk": false}
 	for _, p := range entries[Project](a, "projects") {
 		names = append(names, p.Name)
+		editable[p.Name] = p.Edit
 	}
 	m["projects"] = names
+	m["editable"] = editable
 	return m
 }

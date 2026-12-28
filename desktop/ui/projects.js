@@ -4,8 +4,30 @@ function projectSection() {
  ${state.projects.map((p) => `<div class="agentRow"><div class="push"><b>${esc(p.Name)}</b><small>${esc(p.Path)}</small></div>${badge(p.Edit ? "允许编辑" : "分析模式")}${btn("editProject", "settings-2", "", "icon", p.Name, "调整权限") + btn("dropProject", "trash-2", "", "icon", p.Name, "移除目录关联")}</div>`).join("")}
  </section>`
 }
+const capabilityLabel = {
+  edit: "可编辑",
+  readonly: "只读",
+  unknown: "状态未知",
+}
+function projectCapability(node, project) {
+  if (project === "desk") return "readonly"
+  if (node === "local") {
+    const row = state.projects.find((p) => p.Name === project)
+    return row ? (row.Edit ? "edit" : "readonly") : "unknown"
+  }
+  const info = state.nodes?.[node]
+  if (!info || info.state || !Array.isArray(info.projects) || !info.projects.includes(project))
+    return "unknown"
+  const caps = info.editable
+  if (!caps || typeof caps !== "object" || Array.isArray(caps) || !Object.hasOwn(caps, project))
+    return "unknown"
+  return typeof caps[project] === "boolean" ? (caps[project] ? "edit" : "readonly") : "unknown"
+}
+function projectCapabilityText(node, project) {
+  return capabilityLabel[projectCapability(node, project)]
+}
 function canEdit(node, project) {
-  return project !== "desk" && (node !== "local" || state.projects.some((p) => p.Name === project && p.Edit))
+  return projectCapability(node, project) === "edit"
 }
 function projectModal(name) {
   let row = state.projects.find((p) => p.Name === name)

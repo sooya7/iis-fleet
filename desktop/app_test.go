@@ -88,6 +88,11 @@ func TestWorkspaces(t *testing.T) {
 	if _, e := a.directory(s); e != nil {
 		t.Fatal(e)
 	}
+	info := a.localInfo()
+	ed, ok := info["editable"].(M)
+	if !ok || ed["desk"] != false || ed["work"] != true {
+		t.Fatalf("unexpected local editable map: %#v", info["editable"])
+	}
 	a.project(p, true)
 	if _, e := a.directory(s); e == nil {
 		t.Fatal("revocation")
