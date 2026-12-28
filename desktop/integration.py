@@ -8,7 +8,12 @@ calls=[]
 class Mock(http.server.BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def do_GET(self):
-        assert self.path=='/v1/models'
+        if self.path=='/v1-fail/models':
+            self.send_response(401)
+            self.end_headers()
+            self.wfile.write(b'{"error":"RAW_UPSTREAM_BODY_SECRET sk-temp-leak-token Authorization: Bearer"}')
+            return
+        assert self.path=='/v1/models', self.path
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b'{"data":[{"id":"fleet-test"}]}')
@@ -34,6 +39,26 @@ def run():
             target=bin_dir/app
             target.write_text("#!/bin/sh\necho test-version\n")
             target.chmod(0o700)
+        fake_ssh=bin_dir/"ssh"
+        fake_ssh.write_text("""#!/usr/bin/env python3
+import json, sys
+req = json.load(sys.stdin)
+alias = sys.argv[-2]
+if alias == "host-bad-stderr":
+    sys.stderr.write("Permission denied (publickey) -----BEGIN OPENSSH PRIVATE KEY----- SECRET_SSH_KEY\\n")
+    sys.exit(255)
+if alias == "host-bad-bridge":
+    print(json.dumps({"error": "RAW_BRIDGE_SECRET_999"}))
+    sys.exit(0)
+if alias == "host-alpha":
+    if req["op"] == "nodes":
+        print(json.dumps({"alpha": {"freeMiB": 20480, "load1": 0.2, "agents": ["claude"], "projects": ["desk"]}}))
+    elif req["op"] == "list":
+        print(json.dumps([]))
+    sys.exit(0)
+sys.exit(1)
+""")
+        fake_ssh.chmod(0o700)
         env=dict(os.environ,FLEET_TEST_DIR=tmp,PATH=str(bin_dir)+":"+os.environ['PATH'])
         def boot():
             global p,proc
@@ -63,12 +88,55 @@ def run():
             expect(p.locator('#stream')).to_contain_text('本机')
             go('memory');click('memEdit','#memCards');p.locator('#memoryText').fill('我喜欢红烧鲈鱼');click('saveMemo')
             expect(p.locator('#memCards')).to_contain_text('我喜欢红烧鲈鱼')
+            # Decoupled SSH setup while API is incomplete
             go('settings')
+            p.locator('[name=Chat]').select_option('api')
+            p.locator('[name=Alias]').fill('host-alpha')
+            click('connect')
+            expect(p.locator('#toast')).to_contain_text('已连接并保存控制端')
+            expect(p.locator('#sshSection')).to_contain_text('已保存 host-alpha')
+            expect(p.locator('[name=Chat]')).to_have_value('api')
+            # SSH failure preserves previous alias & cache and sanitizes raw errors
+            p.locator('[name=Alias]').fill('host-bad-stderr')
+            click('connect')
+            expect(p.locator('#toast')).to_contain_text('Permission denied')
+            toast_text=p.locator('#toast').inner_text()
+            assert 'OPENSSH PRIVATE KEY' not in toast_text and 'SECRET_SSH_KEY' not in toast_text, toast_text
+            p.locator('[name=Alias]').fill('host-bad-bridge')
+            click('connect')
+            expect(p.locator('#toast')).to_contain_text('控制端返回异常')
+            assert 'RAW_BRIDGE_SECRET_999' not in p.locator('#toast').inner_text()
+            expect(p.locator('#sshSection')).to_contain_text('已保存 host-alpha')
+            # API model fetch failure does not save, does not reset Chat, keeps inputs, and sanitizes raw errors
+            p.locator('[name=Base]').fill('http://127.0.0.1:'+str(server.server_port)+'/v1-fail')
+            p.locator('[name=Key]').fill('sk-temp-leak-token')
+            p.locator('[name=Chat]').select_option('api')
+            click('models')
+            expect(p.locator('#toast')).to_contain_text('HTTP 401')
+            toast_text=p.locator('#toast').inner_text()
+            for forbidden in ('RAW_UPSTREAM_BODY_SECRET','sk-temp-leak-token','Bearer'):
+                assert forbidden not in toast_text, toast_text
+            expect(p.locator('[name=Base]')).to_have_value('http://127.0.0.1:'+str(server.server_port)+'/v1-fail')
+            expect(p.locator('[name=Key]')).to_have_value('sk-temp-leak-token')
+            expect(p.locator('[name=Chat]')).to_have_value('api')
+            # Refresh page -> failed API candidate was not persisted, previous SSH alias remains
+            p.reload();p.locator('#prompt').wait_for();go('settings')
+            expect(p.locator('[name=Base]')).to_have_value('')
+            expect(p.locator('[name=Alias]')).to_have_value('host-alpha')
+            # Configure API even when SSH input holds invalid unsaved text
+            p.locator('[name=Alias]').fill('bad host --option')
             p.locator('[name=Base]').fill('http://127.0.0.1:'+str(server.server_port)+'/v1')
             p.locator('[name=Chat]').select_option('api')
             click('models')
             click('pickModel')
-            expect(p.locator('[name=Model]')).to_have_value('fleet-test'); p.wait_for_timeout(180)
+            expect(p.locator('[name=Model]')).to_have_value('fleet-test')
+            expect(p.locator('[name=Alias]')).to_have_value('bad host --option')
+            p.wait_for_timeout(180)
+            if os.environ.get('SCREENSHOT_DIR'):
+                p.reload();p.locator('#prompt').wait_for();go('settings')
+                p.screenshot(path=os.path.join(os.environ['SCREENSHOT_DIR'],'settings-light.png'))
+            go('hosts')
+            expect(p.locator('#view')).to_contain_text('alpha')
             go('chat')
             chat('我爱吃什么鱼？')
             expect(p.locator('.msg .bubble strong').last).to_have_text('收到')
@@ -78,6 +146,11 @@ def run():
             p.wait_for_timeout(450);stop();boot()
             expect(p.locator('#prompt')).to_have_value('重启后还在的草稿')
             expect(p.locator('#stream')).to_contain_text('我爱吃什么鱼')
+            go('settings')
+            expect(p.locator('[name=Base]')).to_have_value('http://127.0.0.1:'+str(server.server_port)+'/v1')
+            expect(p.locator('[name=Model]')).to_have_value('fleet-test')
+            expect(p.locator('[name=Alias]')).to_have_value('host-alpha')
+            go('chat')
             chat('这次是接着聊吗')
             assert '我爱吃什么鱼' in json.dumps(calls[-1],ensure_ascii=False)
             click('history');p.locator('#historySearch').fill('鱼')
@@ -115,6 +188,12 @@ def run():
             go('settings')
             p.locator('[name=Theme]').select_option('dark');click('saveSettings')
             expect(p.locator('html')).to_have_attribute('data-theme','dark')
+            if os.environ.get('SCREENSHOT_DIR'):
+                p.screenshot(path=os.path.join(os.environ['SCREENSHOT_DIR'],'settings-dark.png'))
+            # Explicit disconnect SSH clears alias while keeping API settings
+            click('disconnect');click('confirm')
+            expect(p.locator('#sshSection')).to_contain_text('未配置')
+            expect(p.locator('[name=Base]')).to_have_value('http://127.0.0.1:'+str(server.server_port)+'/v1')
             go('memory');click('forget','#memCards');click('confirm')
             expect(p.locator('#memCards')).to_contain_text('还没有长期记忆')
             go('settings');click('diagnose')
@@ -128,7 +207,7 @@ def run():
                     go(tab)
                     assert p.locator('#view').evaluate('v=>v.scrollWidth<=v.clientWidth+1'),(w,tab)
             assert not errors,errors
-            print('PASS · 2 boots, memory + draft persistence, local commands, streaming, recall, history, output filtering, templates, two-step workflow, results, export, theme, 3 sizes, project scopes, agent shortcut, loop stop, diagnostics')
+            print('PASS · 2 boots, decoupled API/SSH settings + failures + refresh + restart + disconnect, memory + draft persistence, local commands, streaming, recall, history, output filtering, templates, two-step workflow, results, export, theme, 3 sizes, project scopes, agent shortcut, loop stop, diagnostics')
         except Exception:
             print(errors,p.locator('body').inner_text()[-800:])
             p.screenshot(path='/tmp/failure.png')

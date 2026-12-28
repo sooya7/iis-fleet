@@ -8,10 +8,9 @@ function toggle(name, label, value, help = "") {
 }
 const title = (s, desc, ic) =>
   `<div class="blockTitle"><i class="box">${ico(ic, 19)}</i><div><h2>${s}</h2><p>${desc}</p></div></div>`
-function settingsPage() {
+function apiSectionHTML() {
   const s = state.config
-  return `<form id="config" autocomplete="off">
- <section class="panel">${title("聊天与模型", "聊天记录保留在这台电脑上，切换服务后继续同一段对话。", "message-circle")}
+  return `<section class="panel" id="apiSection">${title("聊天与模型", "聊天记录保留在这台电脑上，切换服务后继续同一段对话。", "message-circle")}
  <div class="grid two">${select(
    "Chat",
    "聊天方式",
@@ -32,9 +31,20 @@ function settingsPage() {
    s.LocalAgent,
  )}</div>
  <div class="grid two">${field("Base", "接口根地址", s.Base, 'placeholder="https://你的网关/v1" spellcheck="false"') + field("Key", "API 密钥", "", 'type="password" autocomplete="new-password" placeholder="' + (s.HasKey ? "已保存 · 留空不变" : "可留空 · Windows 用户保护") + '"')}</div>
- <div class="grid two">${field("Model", "模型 ID", s.Model, 'placeholder="手动填写或拉取后选择" list="modelList"')}<div class="row end">${btn("models", "refresh-cw", "保存接口并拉取模型", "soft")}</div></div>
+ <div class="grid two">${field("Model", "模型 ID", s.Model, 'placeholder="手动填写或拉取后选择" list="modelList"')}<div class="row end">${btn("models", "refresh-cw", "获取模型", "soft")}</div></div>
  <datalist id="modelList">${opts(lastModelList, "")}</datalist>
- ${s.HasKey ? toggle("Remove", "清除已保存的密钥", false) : ""}
+ <div class="row spread footRow"><small>${s.HasKey ? "已保存接口密钥，留空保存不会清除。" : "可独立配置模型接口，不影响控制端连接。"}</small><div class="row">${s.HasKey ? btn("clearKey", "trash-2", "清除旧密钥", "soft") : ""}${btn("saveApi", "check", "保存模型设置", "primary")}</div></div></section>`
+}
+function sshSectionHTML() {
+  const s = state.config
+  return `<section class="panel" id="sshSection">${title("连接控制端", "使用 Windows OpenSSH 的既有登录配置，不在应用中保存 SSH 私钥。", "server")}
+ ${field("Alias", "控制端 SSH 别名或 user@host", s.Alias, 'list="aliasList" placeholder="选择或输入已有的别名"', "仅支持已经验证主机指纹、可免交互连接的账号。")}
+ <datalist id="aliasList">${opts(state.aliases || [], "")}</datalist>
+ <div class="row spread footRow"><small>OpenSSH · ${state.nodes.local.ssh ? "已检测到" : "未检测到"}${s.Alias ? " · 已保存 " + esc(s.Alias) : " · 未配置"}${state.synced ? " · 同步于 " + date(state.synced) : ""}</small><div class="row">${s.Alias ? btn("disconnect", "unplug", "断开连接", "soft") : ""}${btn("connect", "plug", "测试并保存连接", "primary")}</div></div></section>`
+}
+function prefSectionHTML() {
+  const s = state.config
+  return `<div id="prefSection"><section class="panel">${title("助理偏好与外观", "对话风格、上下文条数与界面外观可单独保存。", "sliders-horizontal")}
  <label class="field">助理偏好<textarea name="Persona" rows="3" maxlength="3500">${esc(s.Persona)}</textarea></label>
  <div class="grid two">${field("Recent", "带入最近消息条数", s.Recent, 'type="number" min="2" max="64"')}${select(
    "Theme",
@@ -47,40 +57,115 @@ function settingsPage() {
  )}</div>
  ${toggle("Recall", "使用长期记忆", s.Recall, "取置顶和相关记忆及早期对话片段，最多 8 条、3000 字。")}
  ${toggle("ShareStatus", "让助理看见任务和节点", s.ShareStatus, "发送最近任务标题、状态及节点快照。聊天可以提出流程草案，需要你确认执行。")}</section>
- <section class="panel">${title("连接控制端", "使用 Windows OpenSSH 的既有登录配置，不在应用中保存 SSH 私钥。", "server")}
- ${field("Alias", "控制端 SSH 别名或 user@host", s.Alias, 'list="aliasList" placeholder="选择或输入已有的别名"', "仅支持已经验证主机指纹、可免交互连接的账号。")}
- <datalist id="aliasList">${opts(state.aliases || [], "")}</datalist>
- <div class="row spread"><small>OpenSSH · ${state.nodes.local.ssh ? "已检测到" : "未检测到"}</small>${btn("connect", "plug", "保存并测试连接", "soft")}</div></section>
  <section class="panel">${title("常驻与数据", "本地数据目录 · " + esc(state.dir), "database")}
  ${toggle("Tray", "关闭窗口后留在托盘", s.Tray, "通过托盘图标右键菜单彻底退出。")}
  ${toggle("Startup", "登录 Windows 时启动", s.Startup, "仅为当前 Windows 账号启用。")}
  <div class="row footRow">${btn("export", "download", "导出对话、记忆和模板", "soft") + btn("folder", "folder-open", "打开数据目录", "soft") + btn("diagnose", "activity", "运行本机自检", "soft")}</div>
  <small>本机记录和导出文件包含明文内容，导出时不包含接口密钥。</small></section>
- <div class="row right">${btn("saveSettings", "check", "保存设置", "primary")}</div></form>`
+ <div class="row right">${btn("saveSettings", "check", "保存偏好设置", "primary")}</div></div>`
 }
-async function saveSettings(fetchModels = false) {
-  const f = $("#config"),
-    form = new FormData(f),
-    c = { ...state.config }
-  for (const n of ["Alias", "Base", "Model", "Chat", "Persona", "Theme", "LocalAgent"]) c[n] = form.get(n)
-  for (const n of ["Recall", "ShareStatus", "Tray", "Startup"]) c[n] = form.has(n)
-  c.Recent = Number(form.get("Recent"))
-  let next = c.Chat
-  if (fetchModels && c.Chat === "api" && !c.Model) c.Chat = "guide"
-  await api("configure", { Config: c, Key: form.get("Key"), Remove: form.has("Remove") })
+function settingsPage() {
+  return `<form id="config" autocomplete="off">${apiSectionHTML()}${sshSectionHTML()}${prefSectionHTML()}</form>`
+}
+function refreshSettingsSection(id, htmlFn) {
+  if (tab === "settings") {
+    const el = $("#" + id)
+    if (el) el.outerHTML = htmlFn()
+  }
+  sidebar()
+  header()
+}
+async function fetchModels() {
+  const sec = $("#apiSection")
+  const base = sec.querySelector("[name=Base]").value
+  const key = sec.querySelector("[name=Key]").value
+  const list = await api("models", { Base: base, Key: key })
+  lastModelList = list
+  if (tab !== "settings") return
+  $("#modelList").innerHTML = opts(lastModelList, "")
+  modal(
+    "选择模型",
+    `<input id="modelFilter" class="full" placeholder="搜索 ${lastModelList.length} 个模型"><div id="available"></div>`,
+  )
+  modelChoices("")
+}
+async function saveApiSettings(overrides = {}) {
+  const sec = $("#apiSection")
+  const val = (n) => sec.querySelector('[name="' + n + '"]').value
+  const c = {
+    Chat: overrides.Chat ?? val("Chat"),
+    LocalAgent: overrides.LocalAgent ?? val("LocalAgent"),
+    Base: overrides.Base ?? val("Base"),
+    Model: overrides.Model ?? val("Model"),
+  }
+  const key = val("Key")
+  await api("configureApi", { Config: c, Key: key })
   await load()
-  if (tab === "settings") render()
-  if (fetchModels) {
-    lastModelList = await api("models")
-    if (tab !== "settings") return
-    $("#modelList").innerHTML = opts(lastModelList, "")
-    $("#config [name=Chat]").value = next
-    modal(
-      "选择模型",
-      `<input id="modelFilter" class="full" placeholder="搜索 ${lastModelList.length} 个模型"><div id="available"></div>`,
-    )
-    modelChoices("")
-  } else toast("设置已保存")
+  refreshSettingsSection("apiSection", apiSectionHTML)
+  toast("模型设置已保存")
+}
+function clearApiKey() {
+  return confirmIt(
+    "清除已保存的 API 密钥？",
+    "<p>仅删除本地保存的接口密钥，不影响接口地址、模型名称或 SSH 控制端配置。</p>",
+    async () => {
+      await api("clearKey")
+      await load()
+      refreshSettingsSection("apiSection", apiSectionHTML)
+      toast("已清除保存的密钥")
+    },
+    "清除密钥",
+    true,
+  )
+}
+async function connectSsh() {
+  if (syncing) return
+  const sec = $("#sshSection")
+  const alias = sec.querySelector("[name=Alias]").value
+  syncing = true
+  header()
+  toast("正在验证控制端连接…")
+  try {
+    await api("connectSsh", { Alias: alias })
+    await load()
+    refreshSettingsSection("sshSection", sshSectionHTML)
+    toast("已连接并保存控制端")
+  } finally {
+    syncing = false
+    header()
+  }
+}
+function disconnectSsh() {
+  return confirmIt(
+    "断开控制端连接？",
+    "<p>将清除已保存的 SSH 别名及远端节点缓存，不影响模型 API 或本地设置。</p>",
+    async () => {
+      await api("disconnectSsh")
+      await load()
+      refreshSettingsSection("sshSection", sshSectionHTML)
+      toast("已断开控制端连接")
+    },
+    "断开连接",
+    true,
+  )
+}
+async function saveGeneralSettings() {
+  const sec = $("#prefSection")
+  const val = (n) => sec.querySelector('[name="' + n + '"]').value
+  const checked = (n) => sec.querySelector('[name="' + n + '"]').checked
+  const c = {
+    Persona: val("Persona"),
+    Recent: Number(val("Recent")),
+    Theme: val("Theme"),
+    Recall: checked("Recall"),
+    ShareStatus: checked("ShareStatus"),
+    Tray: checked("Tray"),
+    Startup: checked("Startup"),
+  }
+  await api("configureGeneral", { Config: c })
+  await load()
+  refreshSettingsSection("prefSection", prefSectionHTML)
+  toast("偏好设置已保存")
 }
 function modelChoices(q) {
   $("#available").innerHTML =

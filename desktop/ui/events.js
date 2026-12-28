@@ -129,18 +129,22 @@ async function action(act, x) {
       return render()
     }
     case "saveSettings":
-      await saveSettings()
-      return
+      return saveGeneralSettings()
+    case "saveApi":
+      return saveApiSettings()
+    case "clearKey":
+      return clearApiKey()
     case "connect":
-      await saveSettings()
-      return sync()
+      return connectSsh()
+    case "disconnect":
+      return disconnectSsh()
     case "models":
-      return saveSettings(true)
+      return fetchModels()
     case "pickModel":
       close()
-      $("#config [name=Model]").value = x
-      $("#config [name=Chat]").value = "api"
-      return saveSettings()
+      $("#apiSection [name=Model]").value = x
+      $("#apiSection [name=Chat]").value = "api"
+      return saveApiSettings({ Model: x, Chat: "api" })
     case "sync":
       return sync()
     case "diagnose": {

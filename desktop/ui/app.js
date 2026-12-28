@@ -151,7 +151,7 @@ function header() {
          : tab === "build"
            ? btn("templates", "layout-template", "流程模板", "soft") +
              btn("reset", "plus", "新建流程", "soft")
-           : btn("saveSettings", "check", "保存设置", "primary")
+           : ""
  }</div>`
 }
 function render() {
